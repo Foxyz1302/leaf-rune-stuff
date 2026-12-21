@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/leaf-pasteboard",
+    "crates/leaf-ui",
+    "crates/mpv-engine",
+    "crates/mpv-session",
+]
+
+[workspace.dependencies]
+# Lockstep rule: this rev must match every consuming app's rune rev
+# (crates pass Rune types across boundaries). Bump in the same change
+# as the apps.
+rune = { git = "https://github.com/anomalyco/rune", rev = "c8e713a3f6b50a13ac0f1eab4d9a3dbbebb19af1" }
+tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
