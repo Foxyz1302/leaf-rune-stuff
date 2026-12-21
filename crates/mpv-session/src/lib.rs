@@ -191,6 +191,7 @@ pub struct SessionStats {
     pub container_fps: Option<f64>,
     pub vo_drops: i64,
     pub decoder_drops: i64,
+    pub source_size: Option<(u32, u32)>,
 }
 
 enum Backend {

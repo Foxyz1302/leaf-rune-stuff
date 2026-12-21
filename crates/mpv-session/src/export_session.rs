@@ -545,6 +545,7 @@ impl ExportSession {
             container_fps: self.engine.get_property::<f64>("container-fps").ok(),
             vo_drops: self.engine.get_property::<i64>("frame-drop-count").unwrap_or(0),
             decoder_drops: self.engine.get_property::<i64>("decoder-frame-drop-count").unwrap_or(0),
+            source_size: self.source_size,
         }
     }
 
