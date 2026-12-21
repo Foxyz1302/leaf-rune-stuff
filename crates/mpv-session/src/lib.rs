@@ -143,19 +143,24 @@ pub struct SessionOptions {
     pub live: bool,
     /// Set pause before loading so a prepared source never starts playing.
     pub start_paused: bool,
+    /// Render at a fixed size derived from the source (never the
+    /// destination): window resizes then never reallocate the render
+    /// target. Default follow-destination sizing reallocates on
+    /// resize and pairs with app-side coalescing when that matters.
+    pub fixed_export: bool,
 }
 
 impl Default for SessionOptions {
     /// Audio on — the interactive library-caller default.
     fn default() -> Self {
-        Self { audio: true, live: false, start_paused: false }
+        Self { audio: true, live: false, start_paused: false, fixed_export: false }
     }
 }
 
 impl SessionOptions {
     /// No audio device is opened (`ao=null`).
     pub fn silent() -> Self {
-        Self { audio: false, live: false, start_paused: false }
+        Self { audio: false, live: false, start_paused: false, fixed_export: false }
     }
 
     #[must_use]
@@ -169,6 +174,23 @@ impl SessionOptions {
         self.live = live;
         self
     }
+
+    #[must_use]
+    pub fn with_fixed_export(mut self, fixed: bool) -> Self {
+        self.fixed_export = fixed;
+        self
+    }
+}
+
+/// HUD/diagnostic snapshot read on demand from mpv properties.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionStats {
+    pub codec: String,
+    pub hwdec: String,
+    pub estimated_fps: Option<f64>,
+    pub container_fps: Option<f64>,
+    pub vo_drops: i64,
+    pub decoder_drops: i64,
 }
 
 enum Backend {
@@ -339,6 +361,33 @@ impl Session {
     }
 
     /// Select the audio track by mpv id (`aid`).
+    /// Property snapshot for HUD/stats lines. Reads are cheap mpv
+    /// property queries; call on a HUD cadence, not per frame.
+    pub fn stats(&self) -> SessionStats {
+        match &self.0 {
+            Backend::Exported(session) => session.stats(),
+            Backend::Sw(session) => session.stats(),
+        }
+    }
+
+    /// True while mpv is paused for cache under playing intent
+    /// (`paused-for-cache`, mpv FLAG format — INT64 reads are
+    /// rejected by mpv and would silently disable this).
+    pub fn buffering(&self) -> bool {
+        match &self.0 {
+            Backend::Exported(session) => session.buffering(),
+            Backend::Sw(session) => session.buffering(),
+        }
+    }
+
+    /// Loop the current file forever (`loop-file=inf`) or not (`no`).
+    pub fn set_looping(&mut self, looping: bool) {
+        match &mut self.0 {
+            Backend::Exported(session) => session.set_looping(looping),
+            Backend::Sw(session) => session.set_looping(looping),
+        }
+    }
+
     pub fn set_audio_track(&mut self, aid: i64) {
         match &mut self.0 {
             Backend::Exported(session) => session.set_audio_track(aid),

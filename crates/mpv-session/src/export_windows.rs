@@ -124,6 +124,7 @@ pub(crate) struct ExportSession {
     source_size: Option<(u32, u32)>,
     target: (u32, u32),
     render_cap: bool,
+    fixed_export: bool,
     export_size: (u32, u32),
     paused: bool,
     volume: f64,
@@ -242,6 +243,7 @@ impl ExportSession {
             source_size: None,
             target: (0, 0),
             render_cap: true,
+            fixed_export: options.fixed_export,
             export_size: initial,
             paused: options.start_paused,
             volume: 100.0,
@@ -528,8 +530,34 @@ impl ExportSession {
     }
 
 
+    pub fn stats(&self) -> crate::SessionStats {
+        crate::SessionStats {
+            codec: self.engine.get_property::<String>("video-codec").unwrap_or_default(),
+            hwdec: self.engine.get_property::<String>("hwdec-current").unwrap_or_default(),
+            estimated_fps: self.engine.get_property::<f64>("estimated-vf-fps").ok(),
+            container_fps: self.engine.get_property::<f64>("container-fps").ok(),
+            vo_drops: self.engine.get_property::<i64>("frame-drop-count").unwrap_or(0),
+            decoder_drops: self.engine.get_property::<i64>("decoder-frame-drop-count").unwrap_or(0),
+        }
+    }
+
+    pub fn buffering(&self) -> bool {
+        self.engine.get_property::<bool>("paused-for-cache").unwrap_or(false)
+    }
+
+    pub fn set_looping(&mut self, looping: bool) {
+        let _ = self.engine.set_property("loop-file", if looping { "inf" } else { "no" });
+    }
+
     fn recompute_size(&mut self) {
-        let size = fit_render_size_capped(self.target, self.source_size, self.render_cap);
+        let size = if self.fixed_export {
+            match self.source_size {
+                Some(source) => crate::size::fit_render_size_fixed(source, self.render_cap),
+                None => return,
+            }
+        } else {
+            fit_render_size_capped(self.target, self.source_size, self.render_cap)
+        };
         if size == self.export_size || size.0 < 2 || size.1 < 2 {
             return;
         }

@@ -54,6 +54,27 @@ pub fn fit_render_size_capped(
     )
 }
 
+/// Fixed render size for fixed-export sessions: derived from the
+/// source only (1080p-class ceiling when capped, never upscaled),
+/// independent of destination, so window resizes never reallocate
+/// the render target — GPU scaling handles geometry every frame,
+/// like standalone mpv rendering into its own window.
+pub fn fit_render_size_fixed(source: (u32, u32), capped: bool) -> (u32, u32) {
+    if !capped {
+        return (
+            even_dimension(source.0 as f32, u32::MAX),
+            even_dimension(source.1 as f32, u32::MAX),
+        );
+    }
+    let scale = (MAX_RENDER_WIDTH as f32 / source.0 as f32)
+        .min(MAX_RENDER_HEIGHT as f32 / source.1 as f32)
+        .min(1.0);
+    (
+        even_dimension(source.0 as f32 * scale, MAX_RENDER_WIDTH),
+        even_dimension(source.1 as f32 * scale, MAX_RENDER_HEIGHT),
+    )
+}
+
 fn even_dimension(value: f32, max: u32) -> u32 {
     let rounded = ((value / 2.0).round() as u32).saturating_mul(2);
     rounded.clamp(2, max.max(2))
