@@ -2,6 +2,46 @@
 //! block, so attach serially off the UI thread after demux starts.
 use super::{Session, TrackKind, meta};
 use std::sync::mpsc;
+use std::collections::HashSet;
+use mpv_engine::Engine;
+
+// mpv normally appends exactly one external subtitle per successful
+// sub-add. Read only that row. Unusual track reordering, removal or a
+// multi-stream file falls back to comparing subtitle IDs.
+fn subtitle_ids(engine: &Engine) -> (i64, Vec<(i64, bool)>) {
+    let mut ids = Vec::new();
+    let mut count = 0;
+    for i in 0..4096 {
+        let base = format!("track-list/{i}");
+        let Ok(id) = engine.get_property::<i64>(&format!("{base}/id")) else { break };
+        count += 1;
+        if engine.get_property::<String>(&format!("{base}/type")).ok().as_deref() == Some("sub") {
+            ids.push((id, engine.get_property::<bool>(&format!("{base}/external")).unwrap_or(false)));
+        }
+    }
+    (count, ids)
+}
+
+fn added_subtitle(engine: &Engine, count: &mut i64, known: &mut HashSet<i64>) -> Option<i64> {
+    let base = format!("track-list/{count}");
+    if engine.get_property::<i64>(&format!("track-list/{}/id", *count + 1)).is_err()
+        && engine.get_property::<String>(&format!("{base}/type")).ok().as_deref() == Some("sub")
+        && engine.get_property::<bool>(&format!("{base}/external")).unwrap_or(false)
+    {
+        if let Ok(id) = engine.get_property::<i64>(&format!("{base}/id")) {
+            if known.insert(id) {
+                *count += 1;
+                return Some(id);
+            }
+        }
+    }
+    let (size, ids) = subtitle_ids(engine);
+    let added = ids.iter().find(|(id, external)| *external && !known.contains(id)).map(|t| t.0);
+    *count = size;
+    *known = ids.into_iter().map(|t| t.0).collect();
+    added
+}
+
 
 /// A caller's stable stream index and the metadata to show in mpv.
 /// The URL can contain private query parameters. Do not log it.
@@ -149,7 +189,8 @@ impl Session {
             let _ = std::thread::Builder::new()
                 .name("mpv-subtitles".into())
                 .spawn(move || {
-                    let mut known = meta::read_tracks(&engine);
+                    let (mut count, ids) = subtitle_ids(&engine);
+                    let mut known = ids.into_iter().map(|t| t.0).collect();
                     for track in tracks {
                         if lifetime.upgrade().is_none() {
                             break;
@@ -163,17 +204,11 @@ impl Session {
                         {
                             continue;
                         }
-                        let current = meta::read_tracks(&engine);
-                        if let Some(added) = current.iter().find(|t| {
-                            t.ty == TrackKind::Sub
-                                && t.external
-                                && !known.iter().any(|old| old.ty == t.ty && old.id == t.id)
-                        }) {
-                            if tx.send((added.id, track.index)).is_err() {
+                        if let Some(id) = added_subtitle(&engine, &mut count, &mut known) {
+                            if tx.send((id, track.index)).is_err() {
                                 break;
                             }
                         }
-                        known = current;
                     }
                 });
         }
