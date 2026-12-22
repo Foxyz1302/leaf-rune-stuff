@@ -22,11 +22,26 @@ pub(super) struct Subtitles {
     started: usize,
     reloaded: Vec<i64>,
     deferred: Vec<i64>,
+    reload: Option<Reload>,
+    failed_reload: Option<i64>,
     lifetime: std::sync::Arc<()>,
+}
+
+struct Reload {
+    id: i64,
+    index: i64,
+    worker: std::thread::JoinHandle<Option<i64>>,
+}
+
+fn run_reload(engine: &mpv_engine::Engine, id: i64) -> Option<i64> {
+    engine.command("sub-reload", &[&id.to_string()]).ok()?;
+    // mpv may replace a non-final external track with a new ID.
+    Some(engine.get_property::<i64>("sid").unwrap_or(id))
 }
 
 impl Session {
     pub fn attach_subtitles(&mut self, tracks: Vec<ExternalSubtitle>, preferred: Option<i64>) {
+        self.finish_reload();
         self.1 = Subtitles {
             tracks,
             preferred,
@@ -69,6 +84,7 @@ impl Session {
 
     /// Refresh an already attached local SRT after an atomic replacement.
     pub fn reload_local_subtitle(&mut self, index: i64) -> bool {
+        self.finish_reload();
         let Some(&(id, _)) = self.1.ids.iter().find(|(_, i)| *i == index) else {
             return false;
         };
@@ -83,12 +99,55 @@ impl Session {
         self.reload_attached(id, index)
     }
 
-    pub(super) fn refresh_deferred(&mut self, id: i64) {
+    /// Submit a replacement without blocking playback. Wait for
+    /// subtitles_pending() to clear before replacing the same file again.
+    /// A manual selection takes precedence over an outstanding reload.
+    pub fn queue_local_subtitle_reload(&mut self, index: i64) -> bool {
+        if self.subtitles_pending() { return false; }
+        let Some(&(id, _)) = self.1.ids.iter().find(|(_, i)| *i == index) else {
+            return false;
+        };
+        if self.current_track_ids().1 != Some(id) {
+            return self.reload_local_subtitle(index);
+        }
+        let engine = match &self.0 {
+            super::Backend::Exported(s) => s.engine.clone(),
+            super::Backend::Sw(s) => s.engine.clone(),
+        };
+        let Ok(worker) = std::thread::Builder::new().name("mpv-sub-reload".into())
+            .spawn(move || run_reload(&engine, id)) else {
+            return self.reload_attached(id, index);
+        };
+        self.1.reload = Some(Reload { id, index, worker });
+        true
+    }
+
+    /// Consume a failed reload for this caller's stable stream index.
+    pub fn take_subtitle_reload_error(&mut self, index: i64) -> bool {
+        self.1.failed_reload.take_if(|i| *i == index).is_some()
+    }
+
+    // Explicit track edits and source replacement serialize with the
+    // in-flight mpv command. Normal poll only joins a finished worker.
+    pub(super) fn finish_reload(&mut self) -> Option<(i64, i64)> {
+        let Reload { id, index, worker } = self.1.reload.take()?;
+        let Some(sid) = worker.join().ok().flatten() else {
+            self.1.failed_reload = Some(index);
+            return None;
+        };
+        self.note_reload(id, index, sid);
+        Some((id, self.1.ids.iter().find(|t| t.1 == index)?.0))
+    }
+
+    pub(super) fn refresh_deferred(&mut self, id: i64) -> i64 {
         if let Some(&(_, index)) = self.1.ids.iter().find(|(sid, _)| *sid == id) {
             if self.1.deferred.contains(&index) {
-                self.reload_attached(id, index);
+                if self.reload_attached(id, index) {
+                    return self.1.ids.iter().find(|(_, i)| *i == index).map_or(id, |t| t.0);
+                }
             }
         }
+        id
     }
 
     fn reload_attached(&mut self, id: i64, index: i64) -> bool {
@@ -96,14 +155,21 @@ impl Session {
             super::Backend::Exported(s) => &s.engine,
             super::Backend::Sw(s) => &s.engine,
         };
-        if engine.command("sub-reload", &[&id.to_string()]).is_err() {
-            return false;
+        let Some(sid) = run_reload(engine, id) else { return false };
+        self.note_reload(id, index, sid);
+        true
+    }
+
+    fn note_reload(&mut self, id: i64, index: i64, sid: i64) {
+        if sid != id && !self.1.ids.iter().any(|t| t.0 == sid) {
+            if let Some(pair) = self.1.ids.iter_mut().find(|t| t.1 == index) {
+                pair.0 = sid;
+            }
         }
         if !self.1.reloaded.contains(&index) {
             self.1.reloaded.push(index);
         }
         self.1.deferred.retain(|i| *i != index);
-        true
     }
 
     // mpv discards the sub-add title and language on sub-reload.
@@ -126,10 +192,14 @@ impl Session {
     }
 
     pub fn subtitles_pending(&self) -> bool {
-        self.1.started < self.1.tracks.len() || self.1.results.is_some()
+        self.1.reload.is_some() || self.1.started < self.1.tracks.len() || self.1.results.is_some()
     }
 
     pub(super) fn poll_subtitles(&mut self) {
+        if let Some(job) = &self.1.reload {
+            if !job.worker.is_finished() { return; }
+            self.finish_reload();
+        }
         if self.1.tracks.is_empty() {
             return;
         }
