@@ -31,6 +31,18 @@ struct SharedState {
 }
 
 impl SharedState {
+    // Small resize steps reuse the existing allocation. Large downsizes
+    // should release old 4K frames instead of pinning them in idle slots.
+    fn buffer_limit(&self) -> usize {
+        (self.size.0 as usize).saturating_mul(self.size.1 as usize).saturating_mul(8)
+    }
+
+    fn recycle(&mut self, buffer: Vec<u8>) {
+        if self.idle.len() < 2 && buffer.capacity() <= self.buffer_limit() {
+            self.idle.push(buffer);
+        }
+    }
+
     fn take_request(&mut self) -> Option<(u32, u32)> {
         // A paused video may get its only update before the first layout.
         if self.size.0 < 2 || self.size.1 < 2 || !(self.request || self.force && self.rendered_any) {
@@ -93,6 +105,8 @@ impl Shared {
             return;
         }
         state.size = size;
+        let limit = state.buffer_limit();
+        state.idle.retain(|b| b.capacity() <= limit);
         if size.0 >= 2 && size.1 >= 2 {
             state.force = true;
         }
@@ -110,10 +124,7 @@ impl Shared {
     }
 
     fn recycle(&self, buffer: Vec<u8>) {
-        let mut state = self.lock();
-        if state.idle.len() < 2 {
-            state.idle.push(buffer);
-        }
+        self.lock().recycle(buffer);
     }
 
     fn take_error(&self) -> Option<String> {
@@ -618,9 +629,7 @@ fn render_loop(engine: Arc<Engine>, shared: Arc<Shared>) {
                     height,
                     data: buffer,
                 }) {
-                    if state.idle.len() < 2 {
-                        state.idle.push(old.data);
-                    }
+                    state.recycle(old.data);
                 }
                 drop(state);
                 shared.wake_ui();
@@ -631,4 +640,18 @@ fn render_loop(engine: Arc<Engine>, shared: Arc<Shared>) {
             }
         }
     }
+}
+
+
+#[test]
+fn downsizing_releases_idle_and_late_large_buffers() {
+    let shared = Shared::new(Arc::new(|| {}));
+    shared.set_size((128,128));
+    shared.recycle(vec![0; 128*128*4]);
+    assert_eq!(shared.lock().idle.len(), 1);
+    shared.set_size((120,120));
+    assert_eq!(shared.lock().idle.len(), 1);
+    shared.set_size((32,32));
+    shared.recycle(vec![0; 128*128*4]);
+    assert!(shared.lock().idle.is_empty());
 }

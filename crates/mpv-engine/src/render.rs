@@ -284,9 +284,34 @@ impl SwRender {
         // consumer treating the buffer as RGBA/BGRA reads it as alpha and
         // gets garbage transparency. Force opaque here — the quirk
         // belongs to the seam, not to every consumer.
-        for px in buf.chunks_exact_mut(4) {
-            px[3] = 0xFF;
-        }
+        force_opaque(buf);
         Ok(())
+    }
+}
+
+
+// Four pixels at once without assuming alignment or host byte order.
+fn force_opaque(pixels: &mut [u8]) {
+    const ALPHA: u128 = u128::from_ne_bytes([
+        0,0,0,255, 0,0,0,255, 0,0,0,255, 0,0,0,255,
+    ]);
+    let mut blocks = pixels.chunks_exact_mut(16);
+    for block in &mut blocks {
+        let word = u128::from_ne_bytes(block.try_into().unwrap());
+        block.copy_from_slice(&(word | ALPHA).to_ne_bytes());
+    }
+    for pixel in blocks.into_remainder().chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+}
+
+#[test]
+fn alpha_fill_preserves_rgb_and_unaligned_tails() {
+    for count in 0..33 {
+        let mut bytes: Vec<_> = (0..1 + count * 4).map(|v| v as u8).collect();
+        let mut expected = bytes.clone();
+        for i in (4..bytes.len()).step_by(4) { expected[i] = 255; }
+        force_opaque(&mut bytes[1..]);
+        assert_eq!(bytes, expected);
     }
 }
