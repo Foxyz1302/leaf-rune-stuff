@@ -494,14 +494,8 @@ impl ExportBackend for GlContext {
         true
     }
 
-    /// Publish barrier before a DMA-BUF is consumed by another API.
-    /// Unlike IOSurface's flush-coherency contract on macOS, a DMA-BUF
-    /// carries no cross-API ordering guarantee a mere `glFlush` would
-    /// satisfy — Vulkan consumers don't participate in the kernel's
-    /// implicit sync. Until explicit sync-fd export lands (roadmap),
-    /// completion is guaranteed the blunt way: `glFinish` on this
-    /// dedicated thread, so a published frame's pixels are already on
-    /// the bus when the shell sees it and no consumer-side wait exists.
+    /// Fallback for drivers without usable native fences. Vulkan imports
+    /// cannot rely on implicit DMA-BUF synchronization alone.
     fn publish_barrier(&self, _buffer: &SurfaceBuffer) -> bool {
         unsafe { (self.fns.Finish)() };
         true
@@ -1079,3 +1073,7 @@ mod tests {
         }
     }
 }
+
+
+mod fence;
+pub(super) use fence::Publisher;

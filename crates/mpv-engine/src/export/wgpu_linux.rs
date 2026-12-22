@@ -18,7 +18,7 @@
 //!
 //! Linux requires the matching queue for the initial Vulkan acquire.
 //!
-//! No semaphore machinery: the backend's publish barrier is a `glFinish`
+//! No semaphore machinery: the backend waits on a native fence or `glFinish`
 //! (see the platform module), so a frame's pixels are complete before the
 //! shell can ever see the frame. The roadmap's sync-fd tier is what would
 //! put `add_wait_semaphore` back on the table here.

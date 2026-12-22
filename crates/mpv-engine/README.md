@@ -158,18 +158,20 @@ requests. The `export` backend's own loader does this; a shell wiring
 
 ## Roadmap (planned non-default features)
 
-The `export` and `wgpu` features have shipped on all three platforms —
-IOSurface → Metal on macOS; DMA-BUF (GBM + surfaceless EGL, linear
-layout, `glFinish` publish barrier) → Vulkan via wgpu-hal's dmabuf
-import on Linux; shared D3D11 texture (WGL + `WGL_NV_DX_interop2`,
-`glFinish` plus interop unlock as the publish barrier) → DX12 via
-`OpenSharedHandle` on Windows — see above. The rows below remain.
+The `export` and `wgpu` features support IOSurface on macOS, DMA-BUF on
+Linux and shared D3D11 textures on Windows. Linux waits on native EGL
+fences on a worker where supported and falls back to `glFinish`.
+Windows tries registering the NT texture as a GL texture and then as a
+GL renderbuffer before allocating a separate interop texture. The [WGL unlock](https://registry.khronos.org/OpenGL/extensions/NV/WGL_NV_DX_interop.txt)
+returns ownership to Direct3D. The [D3D11 extension](https://registry.khronos.org/OpenGL/extensions/NV/WGL_NV_DX_interop2.txt)
+permits registration of default-usage 2D textures. The backend retains
+the GPU copy on drivers that reject direct registration.
 
 | feature | contents | churn it contains |
 |---|---|---|
 | `egl` | side EGL context + FBO render + RGBA readback (GL-accelerated; the pure-software path is already in core as `render_sw`) | none — stable APIs |
-| `export` (Linux, sync tier) | explicit sync-fd export (`EGL_ANDROID_native_fence_sync`) so the `glFinish` publish barrier can relax into a consumer-side semaphore wait; optional DRM-modifier negotiation as an `ExportOptions` knob | the *permanent* workarounds — e.g. wgpu-hal never enables `VK_KHR_external_semaphore_fd`, so the strict-loader `vkGetSemaphoreFdKHR` path lives here indefinitely |
-| `export` (Windows, sync tier) | a shared D3D11 fence (`ID3D11Device5::CreateFence` + `CreateSharedHandle`) so the `glFinish` publish barrier can relax into a consumer-side wait, and adapter pinning so the shell can force the hidden context onto its own GPU | keyed mutexes are the obvious alternative and are *not* usable — wgpu-hal's DX12 importer never acquires one — so the fence path lives here indefinitely |
+| `export` (Linux, sync tier) | consumer-side GPU semaphore waits for native sync FDs and optional DRM modifier negotiation via `ExportOptions` | the *permanent* workarounds — e.g. wgpu-hal never enables `VK_KHR_external_semaphore_fd`, so the strict-loader `vkGetSemaphoreFdKHR` path lives here indefinitely |
+| `export` (Windows, sync tier) | a shared D3D11 fence (`ID3D11Device5::CreateFence` + `CreateSharedHandle`) for explicit consumer-side waits and adapter pinning | keyed mutexes are the obvious alternative and are *not* usable — wgpu-hal's DX12 importer never acquires one — so the fence path lives here indefinitely |
 
 The default feature set never grows unstable dependencies: a consumer on
 core + `egl` alone is structurally isolated from all of it.
