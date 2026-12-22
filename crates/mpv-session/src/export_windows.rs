@@ -5,8 +5,8 @@
 //! currency swapped: pool frames arrive as `ExportedFrame`s whose
 //! backing shared NT handle (`shared_handle()`, DXGI_FORMAT
 //! B8G8R8A8_UNORM) names a texture Rune imports on its D3D12 device
-//! (one GPU copy into Rune's pooled target on first draw — pin
-//! `rune-media` native_surface/windows docs).
+//! directly when the producer has confirmed readiness and Rune
+//! supports leased sampling. Other frames use Rune's pooled copy path.
 //!
 //! Handle ownership is the one sharp edge. mpv-engine's
 //! `SurfaceBuffer` OWNS the NT handle and closes it on drop, while
@@ -20,12 +20,9 @@
 //! `SharedTexture` keyed by monotonic allocation ID;
 //! per frame we clone the prototype (shared `Arc<OwnedHandle>` —
 //! Rune's importer cache keys on that Arc, so the D3D12 open is
-//! reused) and attach `on_release` carrying the `ExportedFrame`:
-//! released means Rune's copy finished (or the frame was dropped /
-//! superseded / cleared), which is exactly the Linux
-//! `Dmabuf::on_read` -> `presented()` contract. Cloning a
-//! SharedTexture and attaching on_release on the clone does not
-//! disturb the prototype's (empty) slot — pin release semantics.
+//! reused) and attach the release callback only to the clone. On
+//! the direct route all GPU reads and escaped views must finish
+//! before the slot returns to mpv.
 //!
 //! hwdec stays `auto-safe`: under the WGL interop export mpv picks
 //! copy-back d3d11va/dxva2 variants (expected `hwdec-current`
@@ -38,6 +35,18 @@ use std::sync::Arc;
 
 use mpv_engine::{Engine, ExportOptions, ExportedFrame};
 use rune::native_surface::windows::SharedTexture;
+
+// Keep the current Rune revision usable. Once Rune provides the inherent
+// on_direct_release method it takes precedence, and this shim can go.
+trait SharedTextureCompat {
+    fn on_direct_release(self, release: impl FnOnce() + Send + 'static) -> Self;
+}
+
+impl SharedTextureCompat for SharedTexture {
+    fn on_direct_release(self, release: impl FnOnce() + Send + 'static) -> Self {
+        self.on_release(release)
+    }
+}
 use rune::native_surface::Format;
 use rune::{NativeSurface, Waker};
 
@@ -639,17 +648,13 @@ impl ExportSession {
         }
         self.frame_id += 1;
         let frame_id = self.frame_id;
-        // The ExportedFrame moves into on_release: the pool slot is
-        // only released (presented) after Rune's D3D12 copy of the
-        // shared texture completes — or immediately if the frame is
-        // dropped/superseded/cleared before being drawn (pin
-        // SharedTexture::on_release docs). If Rune never draws this
-        // frame, the callback still runs on drop and the frame's own
-        // Drop returns the slot (presented() is idempotent-safe:
-        // it only flags a swap report).
-        let texture = prototype.on_release(move || {
-            frame.presented();
-        });
+        // Cache only undecorated prototypes. Each frame holds its own
+        // producer slot until the last GPU user releases the texture.
+        let texture = if frame.ready_for_sampling() {
+            prototype.on_direct_release(move || frame.presented())
+        } else {
+            prototype.on_release(move || frame.presented())
+        };
         match self.surface.push_shared(texture, frame_id) {
             Ok(()) => {
                 self.size = (width, height);
