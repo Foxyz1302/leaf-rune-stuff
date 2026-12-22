@@ -178,3 +178,12 @@ the first 10-bit request. GBM selects from those layouts. Reject implicit
 or multi-plane buffers and retry with explicit linear storage if allocation
 or EGL setup fails. Consumers without a list retain linear AB30. Remove
 when upstream supports importer-provided layouts for 10-bit exports.
+
+On Windows the exporter first probes both WGL targets for the NT texture.
+When both fail, a legacy texture still needs one producer copy. On D3D11.3
+the exporter queues a [Flush1 event](https://learn.microsoft.com/en-us/windows/win32/api/d3d11_3/nf-d3d11_3-id3d11devicecontext3-flush1)
+under the same context guard as the copy. The worker waits in submission
+order and relays readiness back to the render thread. Each pool buffer
+owns one auto-reset event. A failed wait retires the buffer. Without event
+support the old copy path remains available and the frame does not opt
+into direct sampling.

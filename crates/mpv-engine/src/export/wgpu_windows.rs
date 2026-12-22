@@ -27,8 +27,8 @@
 //! handles a second (`examples/handle_probe.rs` measures it). Returning
 //! the buffer bounds the pool's shared textures to `pool_size` again.
 //!
-//! No fence machinery: the backend's publish barrier is a `glFinish`
-//! plus the interop unlock (see the platform module), so a frame's
+//! No fence machinery: the backend's publish barrier uses the WGL
+//! interop unlock and D3D flush (see the platform module), so a frame's
 //! pixels are complete and the texture is back in D3D's hands before the
 //! shell can ever see the frame. The imported resource is declared to
 //! wgpu in `COMMON` — the state a cross-API shared resource is always in

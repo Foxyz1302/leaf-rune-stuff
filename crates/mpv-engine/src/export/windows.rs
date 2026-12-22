@@ -15,18 +15,12 @@
 //! `D3D11_BIND_RENDER_TARGET` texture registered as a GL texture and
 //! attached to an FBO.
 //!
-//! Two textures per buffer, not one. `wglDXRegisterObjectNV` refuses a
-//! texture created with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` —
-//! registration fails outright, verified on both the NVIDIA and Intel
-//! ICDs — while `ID3D12Device::OpenSharedHandle`, and therefore wgpu's
-//! DX12 import, accepts *only* NT handles. Those two requirements
-//! cannot meet on one resource, so each pool buffer carries an interop
-//! texture that GL renders into (legacy `D3D11_RESOURCE_MISC_SHARED`,
-//! see [`D3D11_MISC_SHARED`]) plus an export texture that the shared NT
-//! handle names, with a `CopyResource` between them in the publish
-//! barrier. The copy is GPU-local on the render device — no readback —
-//! but it does put the Windows tier one copy off the genuinely
-//! zero-copy macOS and Linux paths.
+//! Probe direct GL registration of the NT export texture on the actual
+//! adapter. Some ICDs (including previously tested NVIDIA and Intel)
+//! reject it. Try both texture and renderbuffer registrations before
+//! falling back to a legacy-shared interop texture with a
+//! GPU-local copy to the NT export texture. A failed probe sticks for
+//! the life of the context, including resizes.
 //!
 //! Thread discipline: everything that touches GL or the interop device —
 //! context creation and currency, [`SurfaceBuffer::new`],
@@ -43,7 +37,7 @@
 //! from any thread or process — which is exactly why it is the export
 //! currency (the IOSurface / dmabuf-fd analog).
 //!
-//! Buffer lifetime: each pool buffer owns two D3D11 textures, the export
+//! Buffer lifetime: each pool buffer owns one or two D3D11 textures, the export
 //! texture's shared NT handle, and an interop registration plus GL
 //! names. The export texture and handle travel across threads inside
 //! [`ExportedFrame`](crate::ExportedFrame) and keep the memory alive on
@@ -219,6 +213,11 @@ unsafe extern "system" {
 
 // ---- WGL plus the GL 1.1 core opengl32 exports ----
 
+mod completion;
+pub(super) use completion::Publisher;
+use super::Interop;
+const GL_RENDERBUFFER: u32 = 0x8D41;
+
 // Texture/FBO GL enums shared with the other backends.
 use super::gl_consts::{
     GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE, GL_NEAREST, GL_RGBA8,
@@ -242,7 +241,6 @@ unsafe extern "system" {
     fn glDeleteTextures(n: i32, textures: *const u32);
     fn glBindTexture(target: u32, texture: u32);
     fn glTexParameteri(target: u32, pname: u32, param: i32);
-    fn glFinish();
 }
 
 // ---- WGL_NV_DX_interop2 and ARB_framebuffer_object (loaded, not
@@ -307,14 +305,9 @@ const D3D11_CPU_ACCESS_READ: u32 = 0x0002_0000;
 /// Deliberately *not* `_KEYEDMUTEX`: a keyed mutex would have to be
 /// acquired by the consumer, and neither wgpu nor a plain
 /// `OpenSharedHandle` importer knows to do that. Cross-API ordering is
-/// carried by the publish barrier instead — the same discipline as the
-/// Linux backend's `glFinish` (see [`GlContext::publish_barrier`]).
+/// carried by the publish barrier instead.
 const D3D11_MISC_SHARED_NTHANDLE: u32 = 0x0002 | 0x0800;
-/// `D3D11_RESOURCE_MISC_SHARED` — the *legacy* shared flag, and the only
-/// one `wglDXRegisterObjectNV` will register. Adding
-/// `_NTHANDLE` to it makes registration fail on every ICD tested, which
-/// is why the interop texture and the export texture are separate
-/// resources (see the module docs).
+/// Legacy registration fallback for drivers that reject NT handles.
 const D3D11_MISC_SHARED: u32 = 0x0002;
 const D3D11_MAP_READ: u32 = 1;
 /// `GENERIC_ALL` — the access mask `CreateSharedHandle` wants for a
@@ -886,6 +879,7 @@ pub(crate) struct GlContext {
     /// The interop device tying the GL context to `d3d` — the handle
     /// every `wglDX*ObjectNV` call goes through.
     dx_device: Handle,
+    interop: std::cell::Cell<Interop>,
     fns: GlFns,
     // Teardown order = declaration order once `Drop`'s explicit part has
     // closed the interop device and the GL context: the D3D11 device
@@ -966,6 +960,7 @@ impl GlContext {
         let gl = Self {
             hglrc,
             dx_device,
+            interop: std::cell::Cell::new(Interop::Texture),
             fns,
             d3d: Arc::new(d3d),
             window,
@@ -1060,22 +1055,17 @@ impl ExportBackend for GlContext {
         buffer.lock_for_gl(self)
     }
 
-    /// Publish barrier before the shared texture is consumed by another
-    /// API. Two things happen: `glFinish` retires mpv's GPU work — a
-    /// shared NT handle carries no cross-API ordering guarantee, the
-    /// consumer's D3D12/Vulkan device is a *different* device, and this
-    /// backend deliberately allocates without a keyed mutex so wgpu can
-    /// import the texture at all (same reasoning as the Linux dmabuf
-    /// path) — and the interop unlock hands the texture back to D3D so
-    /// the copy that follows is legal. [`SurfaceBuffer::copy_to_shared`]
-    /// then fills the export texture and flushes, which is what makes
-    /// the handle's openers see finished pixels.
+    /// WGL_NV_DX_interop issue 2 defines unlock as a synchronization
+    /// point for the registered resource. Let D3D acquire that texture
+    /// without first draining unrelated GL work. Flush the D3D context
+    /// before handing the NT handle to a different device as before.
     fn publish_barrier(&self, buffer: &SurfaceBuffer) -> bool {
-        unsafe { glFinish() };
-        if !buffer.unlock_from_gl(self) {
+        // Keep the same immediate-context guard across unlock and copy.
+        let ctx = buffer.d3d.context.lock();
+        if !buffer.unlock_with_context(self) {
             return false;
         }
-        buffer.copy_to_shared();
+        buffer.flush_export(*ctx);
         true
     }
 
@@ -1104,29 +1094,25 @@ impl Drop for GlContext {
     }
 }
 
-/// One pool entry: a pair of BGRA8 `D3D11_BIND_RENDER_TARGET` textures —
-/// the interop one registered through `WGL_NV_DX_interop2` as a GL
-/// texture and attached to a framebuffer mpv renders into, and the
-/// export one carrying the shared NT handle, filled from it by the
-/// publish barrier (the module docs explain why one texture cannot do
-/// both jobs). The texture
-/// and handle travel across threads inside
-/// [`ExportedFrame`](crate::ExportedFrame); the GL name and the interop
-/// object are handles only the render thread ever dereferences.
+/// One export texture and, where required, a separate GL target.
+/// Only the render thread touches the GL and interop registration.
 pub(crate) struct SurfaceBuffer {
     pub(crate) texture_id: u64,
+    pub(crate) ready_for_sampling: bool,
+    waiting: bool,
+    event: Option<std::os::windows::io::OwnedHandle>,
     /// Held by every buffer, not just by the context: an outstanding
     /// frame must stay readable after detach.
     d3d: Arc<D3d11>,
-    /// The exported half: NT-handle-shareable, never registered with GL,
-    /// written only by the publish barrier's `CopyResource`.
+    /// Always owns the NT-shareable texture.
     texture: *mut c_void,
-    /// The GL half: legacy-shared so `wglDXRegisterObjectNV` accepts it,
-    /// never handed to a consumer.
+    /// Null on direct registration. Otherwise owns a distinct legacy
+    /// texture. Drop releases each COM reference exactly once.
     interop_texture: *mut c_void,
     handle: Handle,
     dx_object: Handle,
-    gl_texture: u32,
+    gl_name: u32,
+    renderbuffer: Option<RenderbufferFns>,
     fbo: u32,
     /// Whether the interop object is currently locked for GL. Render
     /// thread only; atomic so the buffer stays `Sync` without a mutex.
@@ -1144,14 +1130,31 @@ pub(crate) struct SurfaceBuffer {
 unsafe impl Send for SurfaceBuffer {}
 unsafe impl Sync for SurfaceBuffer {}
 
-impl ExportBuffer for SurfaceBuffer {
-    type Backend = GlContext;
+// Load these only for the second probe. Missing entry points must leave
+// both the regular texture route and the legacy copy route available.
+struct RenderbufferFns {
+    generate: unsafe extern "system" fn(i32, *mut u32),
+    delete: unsafe extern "system" fn(i32, *const u32),
+    attach: unsafe extern "system" fn(u32, u32, u32, u32),
+}
 
-    /// Create a `width`×`height` buffer. Render thread only, GL context
-    /// current.
-    fn new(gl: &GlContext, width: u32, height: u32) -> Result<Self> {
-        let interop_texture =
-            create_shared_texture(gl.d3d.device, width, height, D3D11_MISC_SHARED)?;
+impl SurfaceBuffer {
+    fn allocate(gl: &GlContext, width: u32, height: u32, mode: Interop) -> Result<Self> {
+        let direct = mode != Interop::LegacyCopy;
+        let renderbuffer = if mode == Interop::Renderbuffer {
+            Some(RenderbufferFns {
+                generate: load_fn!("glGenRenderbuffers" as unsafe extern "system" fn(i32, *mut u32)),
+                delete: load_fn!("glDeleteRenderbuffers" as unsafe extern "system" fn(i32, *const u32)),
+                attach: load_fn!("glFramebufferRenderbuffer" as unsafe extern "system" fn(u32, u32, u32, u32)),
+            })
+        } else {
+            None
+        };
+        let interop_texture = if direct {
+            std::ptr::null_mut()
+        } else {
+            create_shared_texture(gl.d3d.device, width, height, D3D11_MISC_SHARED)?
+        };
         let texture =
             match create_shared_texture(gl.d3d.device, width, height, D3D11_MISC_SHARED_NTHANDLE) {
                 Ok(texture) => texture,
@@ -1174,13 +1177,17 @@ impl ExportBuffer for SurfaceBuffer {
         // every early return goes through `delete_gl` for the GL side.
         static NEXT_TEXTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut buffer = Self {
+            ready_for_sampling: direct,
+            waiting: false,
+            event: if direct { None } else { completion::event() },
             texture_id: NEXT_TEXTURE.fetch_add(1, Ordering::Relaxed),
             d3d: Arc::clone(&gl.d3d),
             texture,
             interop_texture,
             handle,
             dx_object: NULL_HANDLE,
-            gl_texture: 0,
+            gl_name: 0,
+            renderbuffer,
             fbo: 0,
             locked: AtomicBool::new(false),
             width,
@@ -1188,16 +1195,22 @@ impl ExportBuffer for SurfaceBuffer {
         };
         let f = &gl.fns;
         unsafe {
-            glGenTextures(1, &mut buffer.gl_texture);
+            let target = if let Some(rb) = &buffer.renderbuffer {
+                (rb.generate)(1, &mut buffer.gl_name);
+                GL_RENDERBUFFER
+            } else {
+                glGenTextures(1, &mut buffer.gl_name);
+                GL_TEXTURE_2D
+            };
             // Registration touches the immediate context too (see
             // `lock_for_gl`); the guard is scoped so the `lock_for_gl`
             // below — the mutex is not reentrant — takes it afresh.
             let _ctx = gl.d3d.context.lock();
             buffer.dx_object = (f.DXRegisterObject)(
                 gl.dx_device,
-                interop_texture,
-                buffer.gl_texture,
-                GL_TEXTURE_2D,
+                if direct { texture } else { interop_texture },
+                buffer.gl_name,
+                target,
                 WGL_ACCESS_READ_WRITE_NV,
             );
         }
@@ -1216,19 +1229,25 @@ impl ExportBuffer for SurfaceBuffer {
         let status = unsafe {
             (f.GenFramebuffers)(1, &mut buffer.fbo);
             (f.BindFramebuffer)(GL_FRAMEBUFFER, buffer.fbo);
-            (f.FramebufferTexture2D)(
-                GL_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                buffer.gl_texture,
-                0,
-            );
+            if let Some(rb) = &buffer.renderbuffer {
+                (rb.attach)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, buffer.gl_name);
+            } else {
+                (f.FramebufferTexture2D)(
+                    GL_FRAMEBUFFER,
+                    GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D,
+                    buffer.gl_name,
+                    0,
+                );
+            }
             let status = (f.CheckFramebufferStatus)(GL_FRAMEBUFFER);
             (f.BindFramebuffer)(GL_FRAMEBUFFER, 0);
-            glBindTexture(GL_TEXTURE_2D, buffer.gl_texture);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glBindTexture(GL_TEXTURE_2D, 0);
+            if buffer.renderbuffer.is_none() {
+                glBindTexture(GL_TEXTURE_2D, buffer.gl_name);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glBindTexture(GL_TEXTURE_2D, 0);
+            }
             status
         };
         if !buffer.unlock_from_gl(gl) {
@@ -1242,6 +1261,18 @@ impl ExportBuffer for SurfaceBuffer {
             )));
         }
         Ok(buffer)
+    }
+}
+
+impl ExportBuffer for SurfaceBuffer {
+    type Backend = GlContext;
+
+    /// Create a `width`×`height` buffer. Render thread only, GL context
+    /// current.
+    fn new(gl: &GlContext, width: u32, height: u32) -> Result<Self> {
+        super::choose_interop(&gl.interop, |mode| {
+            Self::allocate(gl, width, height, mode)
+        })
     }
 
     fn fbo(&self) -> u32 {
@@ -1276,9 +1307,13 @@ impl ExportBuffer for SurfaceBuffer {
                 drop(ctx);
                 self.dx_object = NULL_HANDLE;
             }
-            if self.gl_texture != 0 {
-                glDeleteTextures(1, &self.gl_texture);
-                self.gl_texture = 0;
+            if self.gl_name != 0 {
+                if let Some(rb) = &self.renderbuffer {
+                    (rb.delete)(1, &self.gl_name);
+                } else {
+                    glDeleteTextures(1, &self.gl_name);
+                }
+                self.gl_name = 0;
             }
         }
     }
@@ -1374,12 +1409,17 @@ impl SurfaceBuffer {
 
     /// Hand the interop object back to D3D, idempotently.
     fn unlock_from_gl(&self, gl: &GlContext) -> bool {
+        let _ctx = self.d3d.context.lock();
+        self.unlock_with_context(gl)
+    }
+
+    // Caller holds the D3D immediate-context lock.
+    fn unlock_with_context(&self, gl: &GlContext) -> bool {
         if self.dx_object.is_null() {
             return true;
         }
         super::transfer_gl_lock(&self.locked, false, || {
             let mut object = self.dx_object;
-            let _ctx = self.d3d.context.lock();
             if unsafe { (gl.fns.DXUnlockObjects)(gl.dx_device, 1, &mut object) } == 0 {
                 tracing::warn!("export: wglDXUnlockObjectsNV failed; skipping publish");
                 return false;
@@ -1396,12 +1436,13 @@ impl SurfaceBuffer {
     /// on a *different* device, and with no keyed mutex in play nothing
     /// else forces this copy out of the immediate context's queue before
     /// that device reads the texture.
-    fn copy_to_shared(&self) {
-        let ctx = self.d3d.context.lock();
+    fn flush_export(&self, ctx: *mut c_void) {
         unsafe {
-            let v = vtbl::<ID3D11DeviceContextVtbl>(*ctx);
-            (v.copy_resource)(*ctx, self.texture, self.interop_texture);
-            (v.flush)(*ctx);
+            let v = vtbl::<ID3D11DeviceContextVtbl>(ctx);
+            if !self.interop_texture.is_null() {
+                (v.copy_resource)(ctx, self.texture, self.interop_texture);
+            }
+            (v.flush)(ctx);
         }
     }
 
@@ -1431,12 +1472,11 @@ impl Drop for SurfaceBuffer {
     }
 }
 
-/// Allocate one of a buffer's two textures: BGRA8 (the one format every
+/// Allocate a pool texture: BGRA8 (the one format every
 /// Windows consumer — D3D11, D3D12, Vulkan, wgpu `Bgra8Unorm` — takes
 /// without conversion), renderable and shader-readable. `misc_flags`
-/// picks which half it is: [`D3D11_MISC_SHARED`] for the texture GL
-/// registers, [`D3D11_MISC_SHARED_NTHANDLE`] for the one the export
-/// handle names. Neither takes a keyed mutex.
+/// selects the NT export texture or the optional legacy GL fallback.
+/// Neither takes a keyed mutex.
 fn create_shared_texture(
     device: *mut c_void,
     width: u32,

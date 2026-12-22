@@ -17,7 +17,7 @@
 //! duplicated via `DuplicateHandle`. So per pool buffer we
 //! duplicate ONCE (std `BorrowedHandle::try_clone_to_owned`, which
 //! is DuplicateHandle inside std) and cache a prototype
-//! `SharedTexture` keyed by (handle value, size, dxgi format);
+//! `SharedTexture` keyed by monotonic allocation ID;
 //! per frame we clone the prototype (shared `Arc<OwnedHandle>` —
 //! Rune's importer cache keys on that Arc, so the D3D12 open is
 //! reused) and attach `on_release` carrying the `ExportedFrame`:
@@ -603,7 +603,7 @@ impl ExportSession {
                     Ok(proto) => {
                         self.buffers.insert(key, proto.clone());
                         self.buffer_order.push_back(key);
-                        while self.buffer_order.len() > 32 {
+                        while self.buffer_order.len() > 4 {
                             match self.buffer_order.pop_front() {
                                 Some(old) => {
                                     self.buffers.remove(&old);

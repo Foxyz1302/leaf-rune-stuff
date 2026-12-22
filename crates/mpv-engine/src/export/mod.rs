@@ -20,7 +20,7 @@
 //! free → rendering → published → in-use(shell) → free. mpv renders into
 //! a free buffer, the platform's publish barrier makes it coherent for
 //! other APIs (`glFlush` under IOSurface's coherency contract on macOS,
-//! `glFinish` on Linux, `glFinish` plus the interop unlock on Windows —
+//! a native fence or `glFinish` on Linux, the interop unlock and D3D flush on Windows —
 //! see each platform module), and the newest published frame replaces an
 //! unconsumed older one — the shell always acquires the latest frame.
 //! While the shell holds every buffer, frames are dropped, not queued.
@@ -122,7 +122,7 @@ pub(crate) trait ExportBackend: Sized {
     /// Barrier guaranteeing every GPU write to `buffer` is complete — and
     /// its exportable storage back in the owning API's hands — before the
     /// frame is published to a consumer. `glFlush` (macOS), `glFinish`
-    /// (Linux), or `glFinish` plus the interop unlock (Windows).
+    /// (Linux fallback when native fences are unavailable), or the interop unlock and D3D flush (Windows).
     /// False means the buffer cannot be published to consumers.
     fn publish_barrier(&self, buffer: &Self::Buffer) -> bool;
 
@@ -230,6 +230,7 @@ pub(crate) struct ExportShared {
     shutdown: AtomicBool,
     /// An mpv update callback fired since the last service.
     update_pending: AtomicBool,
+    callback_pending: AtomicBool,
     /// Render a frame even without a new-frame update — set on resize so
     /// a paused/ended video re-renders at the new size.
     force_render: AtomicBool,
@@ -346,6 +347,7 @@ impl ExportedRender {
             cond: Condvar::new(),
             shutdown: AtomicBool::new(false),
             update_pending: AtomicBool::new(false),
+            callback_pending: AtomicBool::new(false),
             force_render: AtomicBool::new(false),
             swap_pending: AtomicBool::new(false),
             render_dropped: AtomicBool::new(false),
@@ -484,12 +486,17 @@ fn render_thread(
             signal.notify();
         });
     }
+    #[cfg(target_os = "linux")]
+    let publisher = platform::Publisher::start(&gl, shared.clone());
+    #[cfg(windows)]
+    let publisher = std::cell::OnceCell::new();
     let _ = init_tx.send(Ok(()));
 
     loop {
         {
             let mut state = shared.state.lock();
             while !shared.shutdown.load(Ordering::SeqCst)
+                && !shared.callback_pending.load(Ordering::Acquire)
                 && !shared.update_pending.load(Ordering::SeqCst)
                 && !shared.force_render.load(Ordering::SeqCst)
                 && !shared.swap_pending.load(Ordering::SeqCst)
@@ -502,6 +509,12 @@ fn render_thread(
         if shared.shutdown.load(Ordering::SeqCst) {
             break;
         }
+        // on_update may detach the engine. Run it on this thread so the
+        // existing self-detach path can defer joining the render thread.
+        if shared.callback_pending.swap(false, Ordering::AcqRel) {
+            relay();
+            if shared.shutdown.load(Ordering::SeqCst) { break; }
+        }
         if shared.swap_pending.swap(false, Ordering::SeqCst) {
             ctx.report_swap();
         }
@@ -511,7 +524,13 @@ fn render_thread(
         // also gates rendering to real new-frame updates.
         let wants_frame = updated && ctx.update();
         if wants_frame || force {
-            let retry_alloc = render_one(&mut ctx, &gl, &shared, &relay);
+            let retry_alloc = render_one(
+                &mut ctx, &gl, &shared, &*relay,
+                #[cfg(target_os = "linux")]
+                publisher.as_ref(),
+                #[cfg(windows)]
+                &publisher,
+            );
             if retry_alloc {
                 // Buffer allocation failed with nothing outstanding (see
                 // `render_one`): no return/retire will ever re-arm this
@@ -527,6 +546,9 @@ fn render_thread(
             }
         }
     }
+
+    #[cfg(any(target_os = "linux", windows))]
+    drop(publisher); // Collect every in-flight pool buffer before GL teardown.
 
     // Teardown, still on this thread with the GL context current: pooled
     // buffers' GL names first, then the render context (the crate's
@@ -571,6 +593,8 @@ fn render_one(
     gl: &platform::GlContext,
     shared: &Arc<ExportShared>,
     relay: &dyn Fn(),
+    #[cfg(target_os = "linux")] publisher: Option<&platform::Publisher>,
+    #[cfg(windows)] publisher: &std::cell::OnceCell<Option<platform::Publisher>>,
 ) -> bool {
     let (width, height) = unpack_size(shared.target_size.load(Ordering::SeqCst));
     if width == 0 || height == 0 {
@@ -707,6 +731,21 @@ fn render_one(
     // Block-for-target-time is mpv's own pacing, harmless on this
     // dedicated thread.
     let rendered = ctx.render_opengl(fbo, false, true);
+    #[cfg(any(target_os = "linux", windows))]
+    if rendered.is_ok() {
+        // Direct WGL registration needs no worker or thread hop. Once a
+        // legacy copy has been queued, keep every later frame in FIFO order.
+        #[cfg(windows)]
+        let publisher = if buffer.ready_for_sampling {
+            publisher.get().and_then(Option::as_ref)
+        } else {
+            publisher.get_or_init(|| platform::Publisher::start(gl, shared.clone())).as_ref()
+        };
+        if let Some(queue) = publisher {
+            queue.submit(gl, buffer);
+            return false;
+        }
+    }
     if !gl.publish_barrier(&buffer) {
         shared.state.lock().free.push(buffer);
         return false;
@@ -716,14 +755,20 @@ fn render_one(
         shared.state.lock().free.push(buffer);
         return false;
     }
+    publish(shared, buffer, relay);
+    false
+}
+
+fn publish(shared: &ExportShared, buffer: SurfaceBuffer, relay: &dyn Fn()) {
     {
         let mut state = shared.state.lock();
         if let Some(previous) = state.published.replace(buffer) {
             state.free.push(previous);
         }
+        // A pending fence may have held the last slot when mpv updated.
+        shared.buffer_available(false);
     }
     relay();
-    false
 }
 
 /// One rendered video frame, wrapping the exportable buffer the
@@ -865,6 +910,13 @@ impl ExportedFrame {
     #[cfg(target_os = "windows")]
     pub fn texture_id(&self) -> u64 {
         self.buffer().texture_id
+    }
+
+    /// True when WGL released the exported storage directly or a GPU
+    /// completion event has confirmed the producer copy.
+    #[cfg(target_os = "windows")]
+    pub fn ready_for_sampling(&self) -> bool {
+        self.buffer().ready_for_sampling
     }
 
     /// The shared texture's DXGI format — always
@@ -1054,9 +1106,76 @@ fn transfer_gl_lock(locked: &AtomicBool, target: bool, transfer: impl FnOnce() -
     true
 }
 
+/// Each adapter can expose a different subset of the legal WGL targets.
+/// Remember successful choices so unsupported paths cost nothing per frame.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Interop {
+    Texture,
+    Renderbuffer,
+    LegacyCopy,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn choose_interop<T, E>(
+    preferred: &std::cell::Cell<Interop>,
+    mut allocate: impl FnMut(Interop) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    use Interop::*;
+    let mut mode = preferred.get();
+    loop {
+        match allocate(mode) {
+            Ok(buffer) => {
+                preferred.set(mode);
+                return Ok(buffer);
+            }
+            Err(error) => {
+                mode = match mode {
+                    Texture => Renderbuffer,
+                    Renderbuffer => LegacyCopy,
+                    LegacyCopy => return Err(error),
+                };
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_interop_falls_back_once_even_after_resize() {
+        use Interop::*;
+        let mode = std::cell::Cell::new(Texture);
+        assert_eq!(choose_interop(&mode, Ok::<_, ()>), Ok(Texture));
+        let mut attempts = Vec::new();
+        for _ in 0..3 {
+            let result = choose_interop(&mode, |target| {
+                attempts.push(target);
+                (target == LegacyCopy).then_some(target).ok_or(())
+            });
+            assert_eq!(result, Ok(LegacyCopy));
+        }
+        assert_eq!(attempts, [Texture, Renderbuffer, LegacyCopy, LegacyCopy, LegacyCopy]);
+    }
+
+    #[test]
+    fn direct_interop_keeps_renderbuffer_when_texture_registration_fails() {
+        use Interop::*;
+        let mode = std::cell::Cell::new(Texture);
+        let mut attempts = Vec::new();
+        for _ in 0..2 {
+            let result = choose_interop(&mode, |target| {
+                attempts.push(target);
+                (target == Renderbuffer).then_some(target).ok_or(())
+            });
+            assert_eq!(result, Ok(Renderbuffer));
+        }
+        assert_eq!(attempts, [Texture, Renderbuffer, Renderbuffer]);
+        assert_eq!(choose_interop(&mode, |_| Err::<(), _>("allocation")), Err("allocation"));
+        assert_eq!(mode.get(), Renderbuffer);
+    }
 
     #[test]
     fn interop_retries_failed_transfers_without_repeating_successes() {
