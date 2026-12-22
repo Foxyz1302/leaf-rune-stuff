@@ -180,7 +180,7 @@ use super::gl_consts::{
 
 const GL_NO_ERROR: u32 = 0;
 /// GL_RGB10_A2 and Vulkan Rgb10a2Unorm share this little-endian layout.
-const AB30: u32 = u32::from_le_bytes(*b"AB30");
+pub(super) const AB30: u32 = u32::from_le_bytes(*b"AB30");
 
 /// DRM fourcc `'AR24'` (`DRM_FORMAT_ARGB8888`): little-endian B,G,R,A
 /// bytes — the layout Vulkan calls `B8G8R8A8_UNORM` and wgpu calls
@@ -490,7 +490,9 @@ impl ExportBackend for GlContext {
     /// texture is always the render thread's to write. (Windows, whose
     /// exportable storage lives behind a `WGL_NV_DX_interop2` lock, is
     /// why the cross-platform seam has this call at all.)
-    fn begin_render(&self, _buffer: &SurfaceBuffer) {}
+    fn begin_render(&self, _buffer: &SurfaceBuffer) -> bool {
+        true
+    }
 
     /// Publish barrier before a DMA-BUF is consumed by another API.
     /// Unlike IOSurface's flush-coherency contract on macOS, a DMA-BUF
@@ -500,8 +502,9 @@ impl ExportBackend for GlContext {
     /// completion is guaranteed the blunt way: `glFinish` on this
     /// dedicated thread, so a published frame's pixels are already on
     /// the bus when the shell sees it and no consumer-side wait exists.
-    fn publish_barrier(&self, _buffer: &SurfaceBuffer) {
+    fn publish_barrier(&self, _buffer: &SurfaceBuffer) -> bool {
         unsafe { (self.fns.Finish)() };
+        true
     }
 
     fn proc_address(name: &str) -> *mut c_void {
@@ -547,6 +550,7 @@ struct SurfacePlane {
 /// across threads inside [`ExportedFrame`](crate::ExportedFrame); the
 /// GL/EGL names are handles only the render thread ever dereferences.
 pub(crate) struct SurfaceBuffer {
+    pub(super) buffer_id: u64,
     planes: Vec<SurfacePlane>,
     image: EGLImage,
     texture: u32,
@@ -832,7 +836,10 @@ impl SurfaceBuffer {
                 "DMA-BUF framebuffer incomplete (status {status:#x})"
             )));
         }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
+            buffer_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             planes,
             image,
             texture,

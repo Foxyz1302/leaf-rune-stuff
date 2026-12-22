@@ -45,12 +45,8 @@ use crate::is_stream_source;
 use crate::meta::{self, Chapter, Track, TrackKind};
 use crate::size::fit_render_size_capped;
 
-/// Identity of one pool buffer, for caching its prototype
-/// `SharedTexture`: the NT handle value (stable while the pool
-/// buffer lives; mpv-engine owns it) plus the layout tuple, so a
-/// reused handle value after a resize is harmless (the cache is
-/// also bounded-FIFO evicted like the Linux one).
-type BufferKey = (usize, u32, u32, u32);
+/// Allocation identity survives repeated presentation but never handle reuse.
+type BufferKey = u64;
 
 /// Per-buffer diagnostics are env-gated (`STARSYNC_DMABUF_LOG=1`,
 /// the same switch as the Linux backend).
@@ -61,15 +57,6 @@ fn shared_log() -> bool {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false)
     })
-}
-
-fn buffer_key(frame: &ExportedFrame) -> BufferKey {
-    (
-        frame.shared_handle() as usize,
-        frame.width(),
-        frame.height(),
-        frame.dxgi_format(),
-    )
 }
 
 /// Duplicate mpv-engine's borrowed shared NT handle into an owned
@@ -107,6 +94,7 @@ fn rune_format(dxgi_format: u32) -> Result<Format, String> {
 /// One playing source. `poll` moves the newest exported frame into
 /// the `NativeSurface`; transport calls go straight to mpv.
 pub(crate) struct ExportSession {
+    pub(super) metadata: crate::meta::MetadataWatch,
     pub(super) engine: Arc<Engine>,
     surface: NativeSurface,
     /// Prototype shared textures per pool buffer (no `on_release`
@@ -121,7 +109,7 @@ pub(crate) struct ExportSession {
     /// (dxgi_format, 0, 0) of the newest pushed frame (the Linux
     /// (fourcc, modifier, stride) triple has no Windows analog).
     frame_info: Option<(u32, u64, u32)>,
-    source_size: Option<(u32, u32)>,
+    source_size: crate::stream::SourceSize,
     target: (u32, u32),
     render_cap: bool,
     fixed_export: bool,
@@ -135,9 +123,7 @@ pub(crate) struct ExportSession {
     /// shader that failed in mpv); see `take_shader_error`.
     shader_error: Option<String>,
     logged_first_frame: bool,
-    /// A `reopen_live` is in flight: restore the usual
-    /// `live_start_index` once the reopened media reports a position.
-    live_restore: std::cell::Cell<bool>,
+    pub(super) loaded: bool,
     /// The source opened (load + headers).
     opened: Option<(String, Vec<(String, String)>)>,
 }
@@ -215,15 +201,7 @@ impl ExportSession {
             .map_err(|e| format!("mpv export attach failed: {e}"))?;
         if is_stream {
             let _ = engine.set_property("user-agent", "Starsync/0.1");
-            let fields = headers
-                .iter()
-                .filter(|(name, value)| !name.contains(',') && !value.contains(','))
-                .map(|(name, value)| format!("{name}: {value}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            if !fields.is_empty() {
-                let _ = engine.set_property("http-header-fields", fields);
-            }
+            crate::stream::set_headers(&engine, &headers)?;
         }
         if options.start_paused {
             engine.load_paused(&source)
@@ -233,6 +211,7 @@ impl ExportSession {
         .map_err(|_| "mpv load failed".to_owned())?;
 
         let mut session = Self {
+            metadata: crate::meta::MetadataWatch::new(&engine),
             engine,
             surface,
             buffers: HashMap::new(),
@@ -240,7 +219,7 @@ impl ExportSession {
             frame_id: 0,
             size: (0, 0),
             frame_info: None,
-            source_size: None,
+            source_size: Default::default(),
             target: (0, 0),
             render_cap: true,
             fixed_export: options.fixed_export,
@@ -252,7 +231,7 @@ impl ExportSession {
             error: None,
             shader_error: None,
             logged_first_frame: false,
-            live_restore: std::cell::Cell::new(false),
+            loaded: false,
             opened: Some((source.clone(), headers.clone())),
         };
         session.set_volume(100.0);
@@ -389,18 +368,6 @@ impl ExportSession {
         let _ = self.engine.set_property(name, value);
     }
 
-    /// Reopen the current source from the top (mpv `loadfile` of
-    /// its own `path` property; Dart `reloadVideo`). Best-effort.
-    pub fn reload(&self) -> bool {
-        match self.engine.get_property::<String>("path") {
-            Ok(path) if !path.is_empty() => self
-                .engine
-                .command("loadfile", &[path.as_str()])
-                .is_ok(),
-            _ => false,
-        }
-    }
-
     pub fn screenshot_to_file(&self, path: &str) -> bool {
         self.screenshot_to_file_mode(path, "video")
     }
@@ -447,25 +414,6 @@ impl ExportSession {
     /// (`demuxer-cache-state` expanded properties).
     pub fn cached_ranges(&self) -> crate::CacheRanges {
         meta::read_cache_ranges(&self.engine)
-    }
-
-    /// Reopen the current source [segments] behind its live edge in
-    /// this same session; the usual option is restored by `poll`
-    /// once the reopened media reports a position.
-    pub fn reopen_live(&self, segments: i64) -> bool {
-        let _ = self
-            .engine
-            .set_property("demuxer-lavf-o", crate::live_start_option(segments));
-        match self.engine.get_property::<String>("path") {
-            Ok(path) if !path.is_empty() => {
-                let ok = self.engine.command("loadfile", &[path.as_str()]).is_ok();
-                if ok {
-                    self.live_restore.set(true);
-                }
-                ok
-            }
-            _ => false,
-        }
     }
 
     /// Seconds of demuxer cache ahead of the playhead:
@@ -519,6 +467,13 @@ impl ExportSession {
         self.recompute_size();
     }
 
+    pub(crate) fn set_fixed_export(&mut self, fixed: bool) {
+        if self.fixed_export != fixed {
+            self.fixed_export = fixed;
+            self.recompute_size();
+        }
+    }
+
     /// Cap the render size at 1080p-class (`true`, the default) or
     /// render at screen size ("sharp video").
     pub fn set_render_cap(&mut self, capped: bool) {
@@ -538,7 +493,7 @@ impl ExportSession {
             container_fps: self.engine.get_property::<f64>("container-fps").ok(),
             vo_drops: self.engine.get_property::<i64>("frame-drop-count").unwrap_or(0),
             decoder_drops: self.engine.get_property::<i64>("decoder-frame-drop-count").unwrap_or(0),
-            source_size: self.source_size,
+            source_size: self.source_size.size,
         }
     }
 
@@ -552,12 +507,12 @@ impl ExportSession {
 
     fn recompute_size(&mut self) {
         let size = if self.fixed_export {
-            match self.source_size {
+            match self.source_size.size {
                 Some(source) => crate::size::fit_render_size_fixed(source, self.render_cap),
                 None => return,
             }
         } else {
-            fit_render_size_capped(self.target, self.source_size, self.render_cap)
+            fit_render_size_capped(self.target, self.source_size.size, self.render_cap)
         };
         if size == self.export_size || size.0 < 2 || size.1 < 2 {
             return;
@@ -565,12 +520,13 @@ impl ExportSession {
         if shared_log() {
             eprintln!(
                 "mpv-session: render size target={:?} source={:?} capped={} export={size:?}",
-                self.target, self.source_size, self.render_cap
+                self.target, self.source_size.size, self.render_cap
             );
         }
         self.export_size = size;
-        // Prototype cache survives resizes (bounded FIFO): keys carry
-        // the full layout tuple, so stale-size entries are inert.
+        // Release retired imports promptly. In-flight frames own their clones.
+        self.buffers.clear();
+        self.buffer_order.clear();
         if let Err(e) = self.engine.set_export_size(size.0, size.1) {
             self.error = Some(format!("mpv export resize failed: {e}"));
         }
@@ -581,14 +537,12 @@ impl ExportSession {
     /// for the status line and are logged; the frame is dropped back
     /// to the pool either way.
     pub fn poll(&mut self) -> bool {
-        if self.live_restore.get() && self.position().is_some() {
-            self.live_restore.set(false);
-            let _ = self.engine.set_property(
-                "demuxer-lavf-o",
-                crate::live_start_option(crate::LIVE_OPEN_SEGMENTS),
-            );
-        }
         for event in self.engine.pump_events() {
+            self.metadata.event(&event);
+            if matches!(event, mpv_engine::PlaybackEvent::Loaded) {
+                self.loaded = true;
+                self.source_size = Default::default();
+            }
             match event {
                 mpv_engine::PlaybackEvent::Failed { message, .. } => {
                     self.error = Some(message);
@@ -603,15 +557,8 @@ impl ExportSession {
                 _ => {}
             }
         }
-        if self.source_size.is_none() {
-            if let Ok(width) = self.engine.get_property::<i64>("dwidth") {
-                if let Ok(height) = self.engine.get_property::<i64>("dheight") {
-                    if width > 0 && height > 0 {
-                        self.source_size = Some((width as u32, height as u32));
-                        self.recompute_size();
-                    }
-                }
-            }
+        if self.source_size.refresh(&self.engine) {
+            self.recompute_size();
         }
         // Latest-wins: intermediates return to the pool unpushed.
         let mut newest: Option<ExportedFrame> = None;
@@ -631,7 +578,7 @@ impl ExportSession {
         let (width, height) = (frame.width(), frame.height());
         let dxgi = frame.dxgi_format();
         let info = (dxgi, 0, 0);
-        let key = buffer_key(&frame);
+        let key = frame.texture_id();
         let cached = self.buffers.contains_key(&key);
         let prototype = match self.buffers.get(&key) {
             Some(proto) => proto.clone(),
