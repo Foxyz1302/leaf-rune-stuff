@@ -35,10 +35,8 @@ use rune::{ClipboardOffer, CopyError, CopyImageError, Image, Latest, Tx, Waker};
 /// and falls back (images) or fails honestly (files) instead.
 pub const MAX_FORMAT_BYTES: usize = 32 * 1024 * 1024;
 
-/// Pixel count at or below which a decoded image is re-encoded inline on
-/// the caller's thread. Above it the encode runs on the worker: the
-/// `to_rgba` pixel clone of a large image alone is several megabytes.
-pub const INLINE_ENCODE_PIXELS: u64 = 1_048_576;
+/// Positive-size images always use the encode worker.
+pub const INLINE_ENCODE_PIXELS: u64 = 0;
 
 /// What a successful copy actually delivered, as far as this crate knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,34 +279,14 @@ impl<S: 'static> Pasteboard<S> {
     }
 
     /// Copy a decoded image, reporting the exact PNG payload size when
-    /// this crate encoded it. Small images encode inline; large ones go
-    /// to the worker and settle from [`poll`](Self::poll). Encode
+    /// this crate encoded it. Decoded images go to the worker and settle
+    /// from [`poll`](Self::poll). Encode
     /// failures, unreadable pixels and over-cap encodes fall back to
     /// Rune's `copy_image_then` with `bytes: None`.
     pub fn copy_image(&mut self, tx: &mut Tx, image: &Image, cb: CopyCallback<S>) {
         let dims = image.size();
         let pixels = dims.map(|[w, h]| w as u64 * h as u64);
-        if pixels.is_some_and(encode_inline) {
-            if let Some(encoded) = image
-                .to_rgba()
-                .and_then(|(w, h, rgba)| encode_png_rgba(w, h, &rgba).ok())
-            {
-                if encoded.len() <= MAX_FORMAT_BYTES {
-                    let outcome = CopyOutcome {
-                        mime: Some("image/png"),
-                        bytes: Some(encoded.len()),
-                        width: dims.map(|[w, _]| w),
-                        height: dims.map(|[_, h]| h),
-                        delivery: Delivery::EncodedPng,
-                    };
-                    copy_png_then(tx, encoded, outcome, cb);
-                    return;
-                }
-            }
-            self.copy_image_rune(tx, image, dims, cb);
-            return;
-        }
-        if pixels.is_none() {
+        if pixels.unwrap_or(0) == 0 {
             self.copy_image_rune(tx, image, dims, cb);
             return;
         }
@@ -340,7 +318,7 @@ impl<S: 'static> Pasteboard<S> {
     /// exact payload size. The caller owns the bytes (a screenshot it
     /// just encoded itself); oversize payloads fail the callback
     /// honestly instead of being silently dropped by Rune. Settles
-    /// through `Tx::copy_formats_then` like the inline image path.
+    /// through `Tx::copy_formats_then`.
     pub fn copy_png_bytes(&mut self, tx: &mut Tx, png: Vec<u8>, cb: CopyCallback<S>) {
         if png.len() > MAX_FORMAT_BYTES {
             // Nothing is queued and the clipboard stays untouched;
@@ -827,9 +805,13 @@ mod tests {
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
 
-        let write = rt
-            .take_copy_request()
-            .expect("copy_image queues a clipboard write");
+        let start = std::time::Instant::now();
+        let write = loop {
+            if let Some(write) = rt.take_copy_request() { break write; }
+            assert!(start.elapsed().as_secs() < 5, "clipboard encode timed out");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            rt.frame(1.0 / 60.0);
+        };
         let payload = write
             .clipboard_offer()
             .and_then(|offer| offer.resolve("image/png"))
