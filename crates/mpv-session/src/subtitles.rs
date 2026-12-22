@@ -2,7 +2,6 @@
 //! block, so attach serially off the UI thread after demux starts.
 use super::{Session, TrackKind, meta};
 use std::sync::mpsc;
-use mpv_engine::Engine;
 
 /// A caller's stable stream index and the metadata to show in mpv.
 /// The URL can contain private query parameters. Do not log it.
@@ -34,7 +33,7 @@ struct Reload {
     worker: std::thread::JoinHandle<Option<i64>>,
 }
 
-fn run_reload(engine: &Engine, id: i64) -> Option<i64> {
+fn run_reload(engine: &mpv_engine::Engine, id: i64) -> Option<i64> {
     engine.command("sub-reload", &[&id.to_string()]).ok()?;
     // mpv may replace a non-final external track with a new ID.
     Some(engine.get_property::<i64>("sid").unwrap_or(id))
