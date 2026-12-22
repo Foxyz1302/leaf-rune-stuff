@@ -5,9 +5,7 @@
 //! mpv-engine's own thread, and `poll` (UI thread) drains the newest
 //! published frame with `acquire_frame` (latest-wins inside the pool).
 
-use std::collections::HashMap;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use mpv_engine::{Engine, ExportOptions, ExportedFrame};
@@ -21,14 +19,7 @@ use crate::is_stream_source;
 use crate::meta::{self, Chapter, Track, TrackKind};
 use crate::size::fit_render_size_capped;
 
-/// Identity of one pool buffer, for caching its `Arc<DmabufBuffer>` so
-/// Rune's importer imports each pool allocation once instead of per
-/// frame. Keyed on the pool fd's live identity (raw fd + dev/inode of
-/// the dmabuf) plus the full layout tuple: the fd and inode stay stable
-/// while the pool buffer lives, and the layout fields make a recycled
-/// fd number after a resize harmless (the cache is also cleared on
-/// resize).
-type BufferKey = (i32, u64, u64, u32, u32, u32, u64, u32, u32);
+const POOL_SIZE: usize = 4;
 
 /// Per-buffer / render-size diagnostics are env-gated
 /// (`STARSYNC_DMABUF_LOG=1`): at 60fps the unconditional lines were
@@ -42,24 +33,6 @@ fn dmabuf_log() -> bool {
     })
 }
 
-fn buffer_key(frame: &ExportedFrame) -> BufferKey {
-    let raw = frame.dma_buf_fd().as_raw_fd();
-    let (dev, ino) = std::fs::metadata(format!("/proc/self/fd/{raw}"))
-        .map(|m| (m.dev(), m.ino()))
-        .unwrap_or((u64::MAX, 0));
-    (
-        raw,
-        dev,
-        ino,
-        frame.width(),
-        frame.height(),
-        frame.fourcc(),
-        frame.modifier(),
-        frame.stride(),
-        frame.plane_offset(),
-    )
-}
-
 /// One playing source. `poll` moves the newest exported frame into the
 /// `NativeSurface`; transport calls go straight to mpv.
 pub(crate) struct ExportSession {
@@ -69,18 +42,16 @@ pub(crate) struct ExportSession {
     inverse_tone_mapping: bool,
     // libmpv reloads glsl-shaders by path when the Anime4K chain changes.
     expansion: Option<tempfile::TempPath>,
+    pub(super) metadata: crate::meta::MetadataWatch,
     pub(super) engine: Arc<Engine>,
     surface: NativeSurface,
-    buffers: HashMap<BufferKey, Arc<DmabufBuffer>>,
-    /// Insertion order of `buffers` keys (bounded retention:
-    /// oldest evicted past the cap, across resizes — the layout
-    /// tuple in each key makes stale-size entries inert).
-    buffer_order: std::collections::VecDeque<BufferKey>,
+    /// One Rune import per live pool allocation.
+    buffers: VecDeque<(u64, Arc<DmabufBuffer>)>,
     frame_id: u64,
     size: (u32, u32),
     /// (fourcc, modifier, stride) of the newest pushed frame.
     frame_info: Option<(u32, u64, u32)>,
-    source_size: Option<(u32, u32)>,
+    source_size: crate::stream::SourceSize,
     target: (u32, u32),
     render_cap: bool,
     fixed_export: bool,
@@ -98,9 +69,7 @@ pub(crate) struct ExportSession {
     /// drained into `error` by `poll`.
     read_errors: Arc<Mutex<Option<String>>>,
     logged_first_frame: bool,
-    /// A `reopen_live` is in flight: restore the usual
-    /// `live_start_index` once the reopened media reports a position.
-    live_restore: std::cell::Cell<bool>,
+    pub(super) loaded: bool,
     /// The source opened (load + headers).
     opened: Option<(String, Vec<(String, String)>)>,
 }
@@ -187,7 +156,7 @@ impl ExportSession {
         };
         engine
             .attach_exported_render(
-                ExportOptions::new(initial.0, initial.1).pool_size(4),
+                ExportOptions::new(initial.0, initial.1).pool_size(POOL_SIZE),
                 move || {
                     let wake = ui_wake
                         .lock()
@@ -201,15 +170,7 @@ impl ExportSession {
             .map_err(|e| format!("mpv export attach failed: {e}"))?;
         if is_stream {
             let _ = engine.set_property("user-agent", "Starsync/0.1");
-            let fields = headers
-                .iter()
-                .filter(|(name, value)| !name.contains(',') && !value.contains(','))
-                .map(|(name, value)| format!("{name}: {value}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            if !fields.is_empty() {
-                let _ = engine.set_property("http-header-fields", fields);
-            }
+            crate::stream::set_headers(&engine, &headers)?;
         }
         if options.start_paused {
             engine.load_paused(&source)
@@ -219,14 +180,14 @@ impl ExportSession {
         .map_err(|_| "mpv load failed".to_owned())?;
 
         let mut session = Self {
+            metadata: crate::meta::MetadataWatch::new(&engine),
             engine,
             surface,
-            buffers: HashMap::new(),
-            buffer_order: std::collections::VecDeque::new(),
+            buffers: VecDeque::with_capacity(POOL_SIZE),
             frame_id: 0,
             size: (0, 0),
             frame_info: None,
-            source_size: None,
+            source_size: Default::default(),
             pq: false,
             hdr_capable: None,
             inverse_tone_mapping: false,
@@ -244,7 +205,7 @@ impl ExportSession {
             import_target_seen: None,
             read_errors: Arc::new(Mutex::new(None)),
             logged_first_frame: false,
-            live_restore: std::cell::Cell::new(false),
+            loaded: false,
             opened: Some((source.clone(), headers.clone())),
         };
         session.set_volume(100.0);
@@ -390,18 +351,6 @@ impl ExportSession {
         }
     }
 
-    /// Reopen the current source from the top (mpv `loadfile` of
-    /// its own `path` property; Dart `reloadVideo`). Best-effort.
-    pub fn reload(&self) -> bool {
-        match self.engine.get_property::<String>("path") {
-            Ok(path) if !path.is_empty() => self
-                .engine
-                .command("loadfile", &[path.as_str()])
-                .is_ok(),
-            _ => false,
-        }
-    }
-
     pub fn screenshot_to_file(&self, path: &str) -> bool {
         self.screenshot_to_file_mode(path, "video")
     }
@@ -448,25 +397,6 @@ impl ExportSession {
     /// (`demuxer-cache-state` expanded properties).
     pub fn cached_ranges(&self) -> crate::CacheRanges {
         meta::read_cache_ranges(&self.engine)
-    }
-
-    /// Reopen the current source [segments] behind its live edge in
-    /// this same session; the usual option is restored by `poll`
-    /// once the reopened media reports a position.
-    pub fn reopen_live(&self, segments: i64) -> bool {
-        let _ = self
-            .engine
-            .set_property("demuxer-lavf-o", crate::live_start_option(segments));
-        match self.engine.get_property::<String>("path") {
-            Ok(path) if !path.is_empty() => {
-                let ok = self.engine.command("loadfile", &[path.as_str()]).is_ok();
-                if ok {
-                    self.live_restore.set(true);
-                }
-                ok
-            }
-            _ => false,
-        }
     }
 
     /// Seconds of demuxer cache ahead of the playhead:
@@ -527,6 +457,13 @@ impl ExportSession {
         self.recompute_size();
     }
 
+    pub(crate) fn set_fixed_export(&mut self, fixed: bool) {
+        if self.fixed_export != fixed {
+            self.fixed_export = fixed;
+            self.recompute_size();
+        }
+    }
+
     /// Cap the render size at 1080p-class (`true`, the default) or
     /// render at screen size ("sharp video").
     pub fn set_render_cap(&mut self, capped: bool) {
@@ -545,7 +482,7 @@ impl ExportSession {
             container_fps: self.engine.get_property::<f64>("container-fps").ok(),
             vo_drops: self.engine.get_property::<i64>("frame-drop-count").unwrap_or(0),
             decoder_drops: self.engine.get_property::<i64>("decoder-frame-drop-count").unwrap_or(0),
-            source_size: self.source_size,
+            source_size: self.source_size.size,
         }
     }
 
@@ -646,7 +583,6 @@ impl ExportSession {
             self.engine.set_export_10bit(false);
         }
         self.buffers.clear();
-        self.buffer_order.clear();
         if dmabuf_log() {
             eprintln!("mpv-session: PQ output {}", self.pq);
         }
@@ -655,14 +591,14 @@ impl ExportSession {
 
     fn recompute_size(&mut self) {
         let size = if self.fixed_export {
-            match self.source_size {
+            match self.source_size.size {
                 Some(source) => crate::size::fit_render_size_fixed(source, self.render_cap),
                 // Destination-sized initial export stands until the
                 // source size lands; poll recomputes then.
                 None => return,
             }
         } else {
-            fit_render_size_capped(self.target, self.source_size, self.render_cap)
+            fit_render_size_capped(self.target, self.source_size.size, self.render_cap)
         };
         if size == self.export_size || size.0 < 2 || size.1 < 2 {
             return;
@@ -670,18 +606,17 @@ impl ExportSession {
         if dmabuf_log() {
             eprintln!(
                 "mpv-session: render size target={:?} source={:?} capped={} export={size:?}",
-                self.target, self.source_size, self.render_cap
+                self.target, self.source_size.size, self.render_cap
             );
         }
-        self.export_size = size;
-        // Buffer cache survives resizes (bounded FIFO below): keys
-        // carry the full layout tuple, so stale-size entries are
-        // inert and returning to a previous size hits the cache
-        // instead of re-importing (the wholesale clear on every
-        // resize was the repeated "new dmabuf buffer" churn).
         if let Err(e) = self.engine.set_export_size(size.0, size.1) {
             self.error = Some(format!("mpv export resize failed: {e}"));
+            return;
         }
+        self.export_size = size;
+        // The engine retires incompatible allocations on resize. Submitted
+        // frames retain their own Arc until the compositor releases them.
+        self.buffers.clear();
     }
 
     /// Drain the newest published frame into the surface. True when a
@@ -689,17 +624,12 @@ impl ExportSession {
     /// by Rune, push failure) land in `error` for the status line and
     /// are logged; the frame is dropped back to the pool either way.
     pub fn poll(&mut self) -> bool {
-        // A live reopen read its start: back to the usual option for
-        // later opens (the app's reopenLive does the same once its
-        // player reports loaded).
-        if self.live_restore.get() && self.position().is_some() {
-            self.live_restore.set(false);
-            let _ = self.engine.set_property(
-                "demuxer-lavf-o",
-                crate::live_start_option(crate::LIVE_OPEN_SEGMENTS),
-            );
-        }
         for event in self.engine.pump_events() {
+            self.metadata.event(&event);
+            if matches!(event, mpv_engine::PlaybackEvent::Loaded) {
+                self.loaded = true;
+                self.source_size = Default::default();
+            }
             match event {
                 mpv_engine::PlaybackEvent::Failed { message, .. } => {
                     self.error = Some(message);
@@ -717,25 +647,18 @@ impl ExportSession {
         if let Some(e) = self.read_errors.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.error = Some(format!("dmabuf read failed: {e}"));
         }
-        if self.source_size.is_none() {
-            if let Ok(width) = self.engine.get_property::<i64>("dwidth") {
-                if let Ok(height) = self.engine.get_property::<i64>("dheight") {
-                    if width > 0 && height > 0 {
-                        self.source_size = Some((width as u32, height as u32));
-                        self.recompute_size();
-                    }
-                }
-            }
+        if self.source_size.refresh(&self.engine) {
+            self.recompute_size();
         }
         // Evidence trail for the headless/windowed device question:
         // log import_target once per change (None before Rune's Vulkan
         // device is noted, Some(render_node) after).
-        let target_now = format!("{:?}", import_target());
-        if self.import_target_seen.as_deref() != Some(target_now.as_str()) {
-            if dmabuf_log() {
+        if dmabuf_log() {
+            let target_now = format!("{:?}", import_target());
+            if self.import_target_seen.as_deref() != Some(target_now.as_str()) {
                 eprintln!("mpv-session: import_target={target_now}");
+                self.import_target_seen = Some(target_now);
             }
-            self.import_target_seen = Some(target_now);
         }
         // Latest-wins: intermediates return to the pool unpushed.
         let mut newest: Option<ExportedFrame> = None;
@@ -757,10 +680,11 @@ impl ExportSession {
         }
         let (width, height) = (frame.width(), frame.height());
         let info = (frame.fourcc(), frame.modifier(), frame.stride());
-        let key = buffer_key(&frame);
-        let cached = self.buffers.contains_key(&key);
-        let buffer = match self.buffers.get(&key) {
-            Some(buffer) => Arc::clone(buffer),
+        let key = frame.buffer_id();
+        let existing = self.buffers.iter().find(|(id, _)| *id == key);
+        let cached = existing.is_some();
+        let buffer = match existing {
+            Some((_, buffer)) => Arc::clone(buffer),
             None => {
                 let dup = match frame.dma_buf_fd().try_clone_to_owned() {
                     Ok(fd) => fd,
@@ -778,17 +702,12 @@ impl ExportSession {
                 match DmabufBuffer::new(plane, [width, height], frame.fourcc()) {
                     Ok(buffer) => {
                         let buffer = Arc::new(buffer);
-                        self.buffers.insert(key, Arc::clone(&buffer));
-                        self.buffer_order.push_back(key);
-                        // Bounded retention across resizes (the pool
-                        // cycles a handful of buffers per size).
-                        while self.buffer_order.len() > 32 {
-                            match self.buffer_order.pop_front() {
-                                Some(old) => {
-                                    self.buffers.remove(&old);
-                                }
-                                None => break,
+                        // A late frame of the old size may still be displayed.
+                        if (width, height) == self.export_size {
+                            if self.buffers.len() == POOL_SIZE {
+                                self.buffers.pop_front();
                             }
+                            self.buffers.push_back((key, Arc::clone(&buffer)));
                         }
                         if dmabuf_log() {
                             eprintln!(
@@ -1032,4 +951,9 @@ fn paused_switch(expand: bool) {
         session.engine.get_property::<String>("target-trc").unwrap(),
         "srgb"
     );
+    assert!(!session.buffers.is_empty());
+    session.set_target((32, 32));
+    assert_eq!(session.export_size, (32, 32));
+    assert!(session.buffers.is_empty(), "old-size imports retained");
+    assert!(session.surface.latest().is_some(), "displayed frame lost");
 }

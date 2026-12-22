@@ -68,6 +68,7 @@ mod export_session;
 mod export_session;
 mod meta;
 mod size;
+mod stream;
 mod sw_session;
 mod subtitles;
 pub use subtitles::ExternalSubtitle;
@@ -399,6 +400,9 @@ impl Session {
     /// Select the subtitle track by mpv id (`sid`); `None` turns
     /// subtitles off.
     pub fn set_subtitle_track(&mut self, sid: Option<i64>) {
+        if let Some(id) = sid {
+            self.refresh_deferred(id);
+        }
         match &mut self.0 {
             Backend::Exported(session) => session.set_subtitle_track(sid),
             Backend::Sw(session) => session.set_subtitle_track(sid),
@@ -422,6 +426,15 @@ impl Session {
         match &self.0 {
             Backend::Exported(session) => session.chapters(),
             Backend::Sw(session) => session.chapters(),
+        }
+    }
+
+    /// Whether the caller should refresh its chapter and track snapshots.
+    /// Direct reads remain available for commands needing immediate feedback.
+    pub fn take_metadata_dirty(&mut self) -> bool {
+        match &mut self.0 {
+            Backend::Exported(session) => session.metadata.take_dirty(),
+            Backend::Sw(session) => session.metadata.take_dirty(),
         }
     }
 
@@ -450,6 +463,8 @@ impl Session {
         if ty == TrackKind::Sub {
             // A manual choice wins even if a saved track is still downloading.
             self.1.preferred = None;
+            self.set_subtitle_track(id);
+            return;
         }
         match &mut self.0 {
             Backend::Exported(session) => session.select_track(ty, id),
@@ -531,12 +546,19 @@ impl Session {
 
     /// Reopen the current source from the top (Dart `reloadVideo`).
     pub fn reload(&mut self) -> bool {
-        let tracks = self.1.tracks.clone();
-        self.attach_subtitles(tracks, self.1.preferred);
-        match &self.0 {
-            Backend::Exported(session) => session.reload(),
-            Backend::Sw(session) => session.reload(),
+        // Consume any outstanding Loaded notification for the outgoing file.
+        self.poll();
+        let (engine, loaded) = match &mut self.0 {
+            Backend::Exported(s) => (&s.engine, &mut s.loaded),
+            Backend::Sw(s) => (&s.engine, &mut s.loaded),
+        };
+        let Ok(path) = engine.get_property::<String>("path") else { return false };
+        if path.is_empty() || engine.command("loadfile", &[&path]).is_err() {
+            return false;
         }
+        *loaded = false;
+        self.attach_subtitles(self.1.tracks.clone(), self.1.preferred);
+        true
     }
 
     /// Capture the current video frame to [path] (mpv
@@ -651,15 +673,16 @@ impl Session {
     /// [segments] behind its live edge (`demuxer-lavf-o`
     /// `live_start_index=-<segments>`, then a reload of mpv's own
     /// `path`): a live stream seeks only inside its cache, so a
-    /// rewind past it opens it again there. The usual
-    /// [`LIVE_OPEN_SEGMENTS`] option is restored once the reopened
-    /// media reports a position (the app's `reopenLive`). False when
-    /// there is nothing to open again.
+    /// rewind past it opens it again there. Scope the override to this
+    /// playlist entry so the outgoing position cannot reset it early.
     pub fn reopen_live(&self, segments: i64) -> bool {
-        match &self.0 {
-            Backend::Exported(session) => session.reopen_live(segments),
-            Backend::Sw(session) => session.reopen_live(segments),
-        }
+        let engine = match &self.0 {
+            Backend::Exported(s) => &s.engine,
+            Backend::Sw(s) => &s.engine,
+        };
+        let Ok(path) = engine.get_property::<String>("path") else { return false };
+        let options = format!("demuxer-lavf-o={}", live_start_option(segments));
+        !path.is_empty() && engine.command("loadfile", &[&path, "replace", "-1", &options]).is_ok()
     }
 
     /// The decoder mpv actually engaged (`hwdec-current`); empty until
@@ -693,6 +716,14 @@ impl Session {
         }
     }
 
+    /// Switch a promoted preview to source-sized rendering without reopening it.
+    pub fn set_fixed_export(&mut self, fixed: bool) {
+        match &mut self.0 {
+            Backend::Exported(session) => session.set_fixed_export(fixed),
+            Backend::Sw(session) => session.set_fixed_export(fixed),
+        }
+    }
+
     /// Cap the render size at 1080p-class (`true`, the default) or
     /// render at screen size ("sharp video", Dart's
     /// `ScreenResSetting`): applies on the next `poll`'s target
@@ -707,11 +738,14 @@ impl Session {
     /// Drain the newest frame into the backend's paint handle.
     /// True when a frame landed (the picture changed).
     pub fn poll(&mut self) -> bool {
-        self.poll_subtitles();
-        match &mut self.0 {
-            Backend::Exported(session) => session.poll(),
-            Backend::Sw(session) => session.poll(),
+        let (changed, loaded) = match &mut self.0 {
+            Backend::Exported(session) => (session.poll(), session.loaded),
+            Backend::Sw(session) => (session.poll(), session.loaded),
+        };
+        if loaded {
+            self.poll_subtitles();
         }
+        changed
     }
 }
 
@@ -893,8 +927,18 @@ mod tests {
             // The live reopen reloads the same source in-session.
             assert!(session.reopen_live(1), "reopen_live on a loaded playlist");
             let deadline = Instant::now() + reopen_secs;
-            while Instant::now() < deadline && session.stream_start().is_none() {
-                session.poll();
+            let Backend::Sw(sw) = &mut session.0 else { unreachable!() };
+            sw.loaded = false;
+            loop {
+                sw.poll();
+                if sw.loaded {
+                    let options = sw.engine.get_property::<String>("options/demuxer-lavf-o").unwrap();
+                    assert!(options.contains("live_start_index=-1"), "{options}");
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Attempt::Miss("live reopen timed out".into());
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Attempt::Ready
@@ -999,6 +1043,14 @@ mod tests {
             let (_, modifier, _) = session.frame_info().expect("published DMA-BUF layout");
             assert_ne!(modifier, 0x00ff_ffff_ffff_ffff, "implicit DMA-BUF layout");
         }
+        // Promote a preview and resize in both directions without
+        // reallocating the source-sized target.
+        session.set_fixed_export(true);
+        assert_eq!(session.stats().source_size, Some((64, 64)));
+        for target in [(32, 32), (1920, 1080), (48, 30)] {
+            session.set_target(target);
+            assert_eq!(session.size(), (64, 64));
+        }
         // hwdec-current readback path works (empty for rawvideo).
         let _ = session.hwdec_current();
         // The settings property wrappers apply without erroring the
@@ -1097,6 +1149,8 @@ mod tests {
 
         // Selection goes through the expanded list: pick the second
         // audio and the subtitle, both stick.
+        assert!(session.take_metadata_dirty());
+        assert!(!session.take_metadata_dirty(), "unchanged lists should stay cached");
         let second_audio = audios[1].id;
         let sub_id = sub.id;
         session.select_track(TrackKind::Audio, Some(second_audio));
@@ -1105,7 +1159,7 @@ mod tests {
         loop {
             session.poll();
             let (aid, sid) = session.current_track_ids();
-            if aid == Some(second_audio) && sid == Some(sub_id) {
+            if aid == Some(second_audio) && sid == Some(sub_id) && session.take_metadata_dirty() {
                 break;
             }
             assert!(Instant::now() < deadline, "track selection did not stick: aid={aid:?} sid={sid:?}");
@@ -1156,6 +1210,29 @@ mod tests {
             assert!(Instant::now() < deadline, "external track did not load");
             std::thread::sleep(Duration::from_millis(20));
         }
+        let external = session.external_subtitle_ids()[0].0;
+        let embedded = session.tracks().iter()
+            .find(|t| !t.external && t.ty == TrackKind::Sub)
+            .expect("generated clip has subtitles").id;
+        for choice in [Some(external), None, Some(embedded)] {
+            session.select_track(TrackKind::Sub, choice);
+            assert_eq!(session.current_track_ids().1, choice);
+            assert!(session.reload_local_subtitle(18));
+            session.poll();
+            assert_eq!(session.current_track_ids().1, choice);
+        }
+        session.select_track(TrackKind::Sub, Some(external));
+        assert_eq!(session.current_track_ids().1, Some(external));
+        assert!(session.reload());
+        assert!(session.external_subtitle_ids().is_empty());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while session.subtitles_pending() {
+            session.poll();
+            assert!(Instant::now() < deadline, "subtitle reload timed out");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(session.external_subtitle_ids().len(), 1);
+        assert_eq!(session.tracks().iter().filter(|t| t.external && t.ty == TrackKind::Sub).count(), 1);
         drop(session);
         let _ = std::fs::remove_dir_all(dir);
     }
