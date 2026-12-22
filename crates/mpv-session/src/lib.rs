@@ -546,12 +546,12 @@ impl Session {
 
     /// Reopen the current source from the top (Dart `reloadVideo`).
     pub fn reload(&mut self) -> bool {
+        // Consume any outstanding Loaded notification for the outgoing file.
+        self.poll();
         match &self.0 {
             Backend::Exported(s) => s.metadata.invalidate(),
             Backend::Sw(s) => s.metadata.invalidate(),
         }
-        // Consume any outstanding Loaded notification for the outgoing file.
-        self.poll();
         let (engine, loaded) = match &mut self.0 {
             Backend::Exported(s) => (&s.engine, &mut s.loaded),
             Backend::Sw(s) => (&s.engine, &mut s.loaded),
