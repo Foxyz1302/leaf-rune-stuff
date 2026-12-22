@@ -86,7 +86,7 @@ mod export;
 mod render;
 
 pub use engine::{
-    EndReason, Engine, EngineBuilder, ObserveId, PlaybackEvent, PropertyFormat, PropertyGet,
+    DemuxCache, EndReason, Engine, EngineBuilder, ObserveId, PlaybackEvent, PropertyFormat, PropertyGet,
     PropertyValue,
 };
 pub use error::{Error, Result};

@@ -29,6 +29,64 @@ fn ensure_c_numeric_locale() {
     });
 }
 
+/// One coherent snapshot of the seekable part of demuxer-cache-state.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DemuxCache {
+    /// Raw start and end times in seconds, in mpv order.
+    pub ranges: Vec<(f64, f64)>,
+    /// The cache contains the beginning of the stream.
+    pub bof: bool,
+    /// The cache contains the end of the stream.
+    pub eof: bool,
+}
+
+impl DemuxCache {
+    fn decode(node: rsmpv::Node) -> Option<Self> {
+        use rsmpv::Node;
+        let Node::Map(fields) = node else { return None };
+        let mut cache = Self::default();
+        for (key, value) in fields {
+            match (key.as_str(), value) {
+                ("bof-cached", Node::Flag(b)) => cache.bof = b,
+                ("eof-cached", Node::Flag(b)) => cache.eof = b,
+                ("seekable-ranges", Node::Array(entries)) => {
+                    for entry in entries.into_iter().take(64) {
+                        let Node::Map(bounds) = entry else { continue };
+                        let time = |key: &str| bounds.iter().find(|(k, _)| k == key)
+                            .and_then(|(_, v)| match v {
+                                Node::Double(s) => Some(*s),
+                                Node::Int64(s) => Some(*s as f64),
+                                _ => None,
+                            });
+                        if let (Some(start), Some(end)) = (time("start"), time("end")) {
+                            cache.ranges.push((start, end));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(cache)
+    }
+}
+
+#[test]
+fn demux_cache_decodes_unordered_maps_and_bounds_range_count() {
+    use rsmpv::Node::*;
+    let pair = Map(vec![("end".into(), Double(9.7)), ("start".into(), Int64(2))]);
+    let mut entries = vec![Map(vec![("start".into(), Double(1.0))])];
+    entries.extend(vec![pair; 100]);
+    let snapshot = DemuxCache::decode(Map(vec![
+        ("eof-cached".into(), Flag(true)),
+        ("unrelated".into(), Int64(3)),
+        ("seekable-ranges".into(), Array(entries)),
+        ("bof-cached".into(), Flag(false)),
+    ])).unwrap();
+    assert_eq!(snapshot.ranges, vec![(2.0, 9.7); 63]);
+    assert!(!snapshot.bof && snapshot.eof);
+    assert!(DemuxCache::decode(None).is_none());
+}
+
 /// Playback lifecycle notifications drained by [`Engine::pump_events`].
 ///
 /// Non-exhaustive: match with a wildcard arm — new variants are additive,
@@ -61,6 +119,8 @@ pub enum PlaybackEvent {
         /// The new value, in the [`PropertyFormat`] the observation chose.
         value: PropertyValue,
     },
+    /// Snapshot delivered by [`Engine::observe_demux_cache`].
+    DemuxCacheChanged(DemuxCache),
     /// A change-only observation fired, or an observed value became unavailable.
     PropertyInvalidated {
         /// Observation handle.
@@ -654,6 +714,18 @@ impl Engine {
         Ok(ObserveId(id))
     }
 
+    /// Subscribe to coherent cache snapshots without polling each range boundary.
+    pub fn observe_demux_cache(&self) -> Result<ObserveId> {
+        let id = self.next_observe_id.fetch_add(1, Ordering::Relaxed);
+        self.mpv.observe_property(id, "demuxer-cache-state", Format::Node)?;
+        Ok(ObserveId(id))
+    }
+
+    /// Read all seekable ranges and boundary flags in one libmpv call.
+    pub fn demux_cache(&self) -> Option<DemuxCache> {
+        DemuxCache::decode(self.mpv.get_property("demuxer-cache-state").ok()?)
+    }
+
     /// Cancel a value or change-only observation.
     pub fn unobserve(&self, id: ObserveId) -> Result<()> {
         self.mpv.unobserve_property(id.0)?;
@@ -738,7 +810,18 @@ impl Engine {
                     name,
                     data,
                 } => {
-                    if matches!(data, PropertyData::None) {
+                    if let PropertyData::Node(node) = data {
+                        if name == "demuxer-cache-state" {
+                            if let Some(cache) = DemuxCache::decode(node) {
+                                out.push(PlaybackEvent::DemuxCacheChanged(cache));
+                            } else {
+                                out.push(PlaybackEvent::PropertyInvalidated {
+                                    id: ObserveId(userdata),
+                                    name,
+                                });
+                            }
+                        }
+                    } else if matches!(data, PropertyData::None) {
                         out.push(PlaybackEvent::PropertyInvalidated {
                             id: ObserveId(userdata),
                             name,

@@ -274,6 +274,7 @@ impl ExportSession {
 
     /// Absolute seek in seconds.
     pub fn seek(&self, secs: f64) {
+        self.metadata.invalidate();
         let _ = self.engine.seek_absolute(secs.max(0.0));
     }
 
@@ -379,49 +380,43 @@ impl ExportSession {
     }
 
     pub fn seeking(&self) -> bool {
-        self.engine.get_property::<bool>("seeking").unwrap_or(false)
+        self.metadata.flag(&self.engine, "seeking")
     }
 
     pub fn position(&self) -> Option<f64> {
-        self.engine
-            .get_property::<f64>("time-pos")
-            .ok()
+        self.metadata.number(&self.engine, "time-pos")
             .filter(|value| value.is_finite())
     }
 
     pub fn duration(&self) -> Option<f64> {
-        self.engine
-            .get_property::<f64>("duration")
-            .ok()
+        self.metadata.number(&self.engine, "duration")
             .filter(|value| value.is_finite() && *value > 0.0)
     }
 
     /// The start time reported by the demuxer (`demuxer-start-time`),
     /// finite only.
     pub fn stream_start(&self) -> Option<f64> {
-        self.engine
-            .get_property::<f64>("demuxer-start-time")
-            .ok()
+        self.metadata.number(&self.engine, "demuxer-start-time")
             .filter(|value| value.is_finite())
     }
 
     /// Whether mpv stopped at the end of what it had (`eof-reached`).
     pub fn completed(&self) -> bool {
-        self.engine.get_property::<bool>("eof-reached").unwrap_or(false)
+        self.metadata.flag(&self.engine, "eof-reached")
     }
 
     /// The demuxer cache's seekable ranges in player time
     /// (`demuxer-cache-state` expanded properties).
     pub fn cached_ranges(&self) -> crate::CacheRanges {
-        meta::read_cache_ranges(&self.engine)
+        self.metadata.cached_ranges(&self.engine)
     }
 
     /// Seconds of demuxer cache ahead of the playhead:
     /// `max(0, demuxer-cache-time - position)`, 0 when either is unavailable.
     pub fn buffered_secs(&self) -> f64 {
-        let (Some(position), Ok(cache_time)) = (
+        let (Some(position), Some(cache_time)) = (
             self.position(),
-            self.engine.get_property::<f64>("demuxer-cache-time"),
+            self.metadata.number(&self.engine, "demuxer-cache-time"),
         ) else {
             return 0.0;
         };
@@ -436,15 +431,11 @@ impl ExportSession {
     /// the first frame configures the video chain.
     /// The `ao` driver mpv actually opened ("null" when silent).
     pub fn audio_output(&self) -> String {
-        self.engine
-            .get_property::<String>("ao")
-            .unwrap_or_default()
+        self.metadata.output(&self.engine, "ao")
     }
 
     pub fn hwdec_current(&self) -> String {
-        self.engine
-            .get_property::<String>("hwdec-current")
-            .unwrap_or_default()
+        self.metadata.output(&self.engine, "hwdec-current")
     }
 
     pub fn take_error(&mut self) -> Option<String> {
@@ -498,7 +489,7 @@ impl ExportSession {
     }
 
     pub fn buffering(&self) -> bool {
-        self.engine.get_property::<bool>("paused-for-cache").unwrap_or(false)
+        self.metadata.flag(&self.engine, "paused-for-cache")
     }
 
     pub fn set_looping(&mut self, looping: bool) {
@@ -557,7 +548,7 @@ impl ExportSession {
                 _ => {}
             }
         }
-        if self.source_size.refresh(&self.engine) {
+        if self.source_size.refresh(&self.engine, &mut self.metadata) {
             self.recompute_size();
         }
         // Latest-wins: intermediates return to the pool unpushed.

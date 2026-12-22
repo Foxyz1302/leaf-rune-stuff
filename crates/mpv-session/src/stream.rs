@@ -33,7 +33,14 @@ pub(super) struct SourceSize {
 }
 
 impl SourceSize {
-    pub fn refresh(&mut self, engine: &Engine) -> bool {
+    pub fn refresh(&mut self, engine: &Engine, watch: &mut crate::meta::MetadataWatch) -> bool {
+        // Read the pair together after the event burst. A resize landing
+        // inside the fallback throttle must still be sampled immediately.
+        if watch.take_size_change() {
+            self.sampled = None;
+        } else if watch.observes_size() {
+            return false;
+        }
         self.sample(Instant::now(), || {
             let w = engine.get_property::<i64>("dwidth").ok()?;
             let h = engine.get_property::<i64>("dheight").ok()?;

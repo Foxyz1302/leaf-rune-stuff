@@ -16,27 +16,201 @@
 //! and cache/compare. Empty when nothing is loaded or the
 //! properties are unavailable.
 
-use mpv_engine::{Engine, PlaybackEvent};
+use mpv_engine::{Engine, PlaybackEvent, PropertyFormat, PropertyValue};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+// An absent transfer function is a valid property observation (audio,
+// startup or untagged video). Only failed registration needs polling.
+#[cfg(target_os = "linux")]
+struct GammaWatch {
+    observing: bool,
+    sample: Option<Option<String>>,
+}
+
+#[cfg(target_os = "linux")]
+impl GammaWatch {
+    fn read(&mut self, get: impl FnOnce() -> Option<String>) -> Option<&str> {
+        if !self.observing || self.sample.is_none() {
+            self.sample = Some(get());
+        }
+        self.sample.as_ref().and_then(|sample| sample.as_deref())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gamma_caches_absence_and_rechecks_after_load() {
+    let mut watch = GammaWatch { observing: true, sample: None };
+    assert_eq!(watch.read(|| None), None);
+    for _ in 0..60 {
+        assert_eq!(watch.read(|| panic!("repeated gamma getter")), None);
+    }
+    watch.sample = Some(Some("pq".into()));
+    assert_eq!(watch.read(|| unreachable!()), Some("pq"));
+    watch.sample = None;
+    assert_eq!(watch.read(|| Some("srgb".into())), Some("srgb"));
+    watch.observing = false;
+    assert_eq!(watch.read(|| None), None);
+    assert_eq!(watch.read(|| Some("pq".into())), Some("pq"));
+}
 
 /// The UI owns the displayed lists. Collapse bursts of mpv changes into
 /// one refresh at its next sample, retaining polling if registration fails.
 pub(crate) struct MetadataWatch {
+    #[cfg(target_os = "linux")]
+    gamma: GammaWatch,
+    cache: Option<CacheRanges>,
     dirty: bool,
     observing: bool,
+    size_events: bool,
+    size_dirty: bool,
+    values: std::collections::HashMap<&'static str, (PropertyValue, Instant)>,
+    reset: AtomicBool,
 }
 
 impl MetadataWatch {
     pub fn new(engine: &Engine) -> Self {
+        let _ = engine.observe_demux_cache();
         let observing = ["track-list", "chapter-list", "aid", "sid"]
             .iter()
             .all(|name| engine.observe_changes(name).is_ok());
-        Self { dirty: true, observing }
+        let size_events = ["dwidth", "dheight"].iter()
+            .all(|name| engine.observe_changes(name).is_ok());
+        for name in ["ao", "hwdec-current"] {
+            let _ = engine.observe(name, PropertyFormat::Str);
+        }
+        // Missing observations retain the synchronous getter. No event
+        // should ever turn an unavailable property into a fabricated zero.
+        for name in ["time-pos", "duration", "demuxer-start-time", "demuxer-cache-time"] {
+            let _ = engine.observe(name, PropertyFormat::Double);
+        }
+        for name in ["seeking", "paused-for-cache", "eof-reached"] {
+            let _ = engine.observe(name, PropertyFormat::Flag);
+        }
+        #[cfg(target_os = "linux")]
+        let gamma = GammaWatch {
+            observing: engine.observe("video-params/gamma", PropertyFormat::Str).is_ok(),
+            sample: None,
+        };
+        Self {
+            #[cfg(target_os = "linux")]
+            gamma,
+            cache: None,
+            dirty: true,
+            observing,
+            size_events,
+            size_dirty: false,
+            values: Default::default(),
+            reset: AtomicBool::new(false),
+        }
     }
 
     pub fn event(&mut self, event: &PlaybackEvent) {
-        if matches!(event, PlaybackEvent::Loaded | PlaybackEvent::PropertyInvalidated { .. }) {
-            self.dirty = true;
+        if self.reset.swap(false, Ordering::Relaxed) {
+            self.cache = None;
+            self.values.retain(|key, _| matches!(*key, "duration" | "demuxer-start-time"));
         }
+        match event {
+            #[cfg(target_os = "linux")]
+            PlaybackEvent::PropertyInvalidated { name, .. } if name == "video-params/gamma" => {
+                self.gamma.sample = Some(None);
+            }
+            #[cfg(target_os = "linux")]
+            PlaybackEvent::PropertyChanged { name, value: PropertyValue::Str(value), .. }
+                if name == "video-params/gamma" => {
+                self.gamma.sample = Some(Some(value.clone()));
+            }
+            PlaybackEvent::Loaded => {
+                #[cfg(target_os = "linux")]
+                { self.gamma.sample = None; }
+                self.dirty = true;
+                self.size_dirty = true;
+                self.values.clear();
+                self.cache = None;
+            }
+            PlaybackEvent::DemuxCacheChanged(snapshot) => {
+                self.cache = Some(cache_ranges_from_props(&snapshot.ranges, snapshot.bof, snapshot.eof));
+            }
+            PlaybackEvent::Ended { .. } | PlaybackEvent::Failed { .. } => self.cache = None,
+            PlaybackEvent::PropertyInvalidated { name, .. } => {
+                if name == "demuxer-cache-state" {
+                    self.cache = None;
+                }
+                self.values.remove(name.as_str());
+                if matches!(name.as_str(), "dwidth" | "dheight") {
+                    self.size_dirty = true;
+                }
+                if matches!(name.as_str(), "track-list" | "chapter-list" | "aid" | "sid") {
+                    self.dirty = true;
+                }
+            }
+            PlaybackEvent::PropertyChanged { name, value, .. } => {
+                if let Some(key) = ["time-pos", "duration", "demuxer-start-time", "demuxer-cache-time",
+                    "seeking", "paused-for-cache", "eof-reached", "ao", "hwdec-current"]
+                    .into_iter().find(|k| *k == name) {
+                    self.values.insert(key, (value.clone(), Instant::now()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cached_ranges(&self, engine: &Engine) -> CacheRanges {
+        if !self.reset.load(Ordering::Relaxed) {
+            if let Some(cache) = &self.cache {
+                return cache.clone();
+            }
+        }
+        engine.demux_cache().map_or_else(CacheRanges::default, |snapshot| {
+            cache_ranges_from_props(&snapshot.ranges, snapshot.bof, snapshot.eof)
+        })
+    }
+
+    pub fn invalidate(&self) {
+        self.reset.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn value(&self, key: &str) -> Option<&PropertyValue> {
+        if self.reset.load(Ordering::Relaxed) { return None; }
+        let (value, at) = self.values.get(key)?;
+        // A caller sampling without polling must still see time advance.
+        if key == "time-pos" && at.elapsed().as_millis() > 80 { return None; }
+        Some(value)
+    }
+
+    pub fn number(&self, engine: &Engine, key: &str) -> Option<f64> {
+        match self.value(key) {
+            Some(PropertyValue::Double(n)) => Some(*n),
+            _ => engine.get_property::<f64>(key).ok(),
+        }
+    }
+
+    pub fn flag(&self, engine: &Engine, key: &str) -> bool {
+        match self.value(key) {
+            Some(PropertyValue::Flag(v)) => *v,
+            _ => engine.get_property::<bool>(key).unwrap_or(false),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn gamma(&mut self, engine: &Engine) -> Option<&str> {
+        self.gamma.read(|| engine.get_property::<String>("video-params/gamma").ok())
+    }
+
+    pub fn output(&self, engine: &Engine, key: &str) -> String {
+        match self.value(key) {
+            Some(PropertyValue::Str(s)) => s.clone(),
+            _ => engine.get_property::<String>(key).unwrap_or_default(),
+        }
+    }
+
+    pub fn take_size_change(&mut self) -> bool {
+        std::mem::take(&mut self.size_dirty)
+    }
+
+    pub fn observes_size(&self) -> bool {
+        self.size_events
     }
 
     pub fn take_dirty(&mut self) -> bool {
@@ -249,34 +423,6 @@ pub fn cache_ranges_from_props(raw: &[(f64, f64)], bof: bool, eof: bool) -> Cach
     CacheRanges { ranges, to_end: eof }
 }
 
-/// Hard bound on the seekable-range walk (a wedged property must not
-/// loop; real caches hold a handful).
-const MAX_CACHE_RANGES: usize = 64;
-
-/// The playing source's demuxer-cache seekable ranges, read through
-/// the expanded properties the same way chapters/tracks are. Empty
-/// while nothing is loaded or mpv names none.
-pub fn read_cache_ranges(engine: &Engine) -> CacheRanges {
-    let mut raw = Vec::new();
-    for i in 0..MAX_CACHE_RANGES {
-        let base = format!("demuxer-cache-state/seekable-ranges/{i}");
-        let (Ok(start), Ok(end)) = (
-            engine.get_property::<f64>(&format!("{base}/start")),
-            engine.get_property::<f64>(&format!("{base}/end")),
-        ) else {
-            break;
-        };
-        raw.push((start, end));
-    }
-    let bof = engine
-        .get_property::<bool>("demuxer-cache-state/bof-cached")
-        .unwrap_or(false);
-    let eof = engine
-        .get_property::<bool>("demuxer-cache-state/eof-cached")
-        .unwrap_or(false);
-    cache_ranges_from_props(&raw, bof, eof)
-}
-
 /// Dart `PlaybackController.waitForTracks`' readiness rule
 /// (playback_controller.dart:524-533): tracks are known, and the
 /// audio selection has settled (some audio track exists => mpv
@@ -360,6 +506,25 @@ mod tests {
         assert_eq!(TrackKind::parse("sub"), Some(TrackKind::Sub));
         assert_eq!(TrackKind::Audio.wire(), "audio");
         assert_eq!(TrackKind::Sub.wire(), "sub");
+    }
+
+    #[test]
+    fn observed_cache_is_reused_until_seek_or_load() {
+        let _guard = crate::tests::acquire_engine_guard();
+        let engine = Engine::builder().property("config", "no").property("ao", "null").build().unwrap();
+        let mut watch = MetadataWatch::new(&engine);
+        let update = PlaybackEvent::DemuxCacheChanged(mpv_engine::DemuxCache {
+            ranges: vec![(1.0, 3.9)], bof: true, eof: true,
+        });
+        watch.event(&update);
+        for _ in 0..2 {
+            assert_eq!(watch.cached_ranges(&engine), CacheRanges { ranges: vec![(0.0, 3.75)], to_end: true });
+        }
+        watch.invalidate();
+        assert_eq!(watch.cached_ranges(&engine), CacheRanges::default());
+        watch.event(&update);
+        watch.event(&PlaybackEvent::Loaded);
+        assert_eq!(watch.cached_ranges(&engine), CacheRanges::default());
     }
 
     #[test]

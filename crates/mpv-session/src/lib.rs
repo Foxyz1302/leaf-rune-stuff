@@ -546,6 +546,10 @@ impl Session {
 
     /// Reopen the current source from the top (Dart `reloadVideo`).
     pub fn reload(&mut self) -> bool {
+        match &self.0 {
+            Backend::Exported(s) => s.metadata.invalidate(),
+            Backend::Sw(s) => s.metadata.invalidate(),
+        }
         // Consume any outstanding Loaded notification for the outgoing file.
         self.poll();
         let (engine, loaded) = match &mut self.0 {
@@ -676,6 +680,10 @@ impl Session {
     /// rewind past it opens it again there. Scope the override to this
     /// playlist entry so the outgoing position cannot reset it early.
     pub fn reopen_live(&self, segments: i64) -> bool {
+        match &self.0 {
+            Backend::Exported(s) => s.metadata.invalidate(),
+            Backend::Sw(s) => s.metadata.invalidate(),
+        }
         let engine = match &self.0 {
             Backend::Exported(s) => &s.engine,
             Backend::Sw(s) => &s.engine,
@@ -1179,6 +1187,30 @@ mod tests {
             assert!(Instant::now() < deadline, "subtitles-off did not stick");
             std::thread::sleep(Duration::from_millis(50));
         }
+        fn cached(session: &Session, name: &str) -> bool {
+            match &session.0 {
+                Backend::Exported(s) => s.metadata.value(name).is_some(),
+                Backend::Sw(s) => s.metadata.value(name).is_some(),
+            }
+        }
+        session.play();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            session.poll();
+            if cached(session, "time-pos") && cached(session, "duration") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing position or duration observation");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        session.seek(5.0);
+        assert!(!cached(session, "time-pos"));
+        while !session.position().is_some_and(|p| p >= 4.9) || !cached(session, "time-pos") {
+            session.poll();
+            assert!(Instant::now() < deadline, "no new position after seek");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
     }
 
     #[test]
@@ -1234,6 +1266,49 @@ mod tests {
         assert_eq!(session.external_subtitle_ids().len(), 1);
         assert_eq!(session.tracks().iter().filter(|t| t.external && t.ty == TrackKind::Sub).count(), 1);
         drop(session);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn observed_demux_cache_matches_the_buffered_clip() {
+        let _guard = acquire_engine_guard();
+        let dir = std::env::temp_dir().join(format!("mpv-session-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let Some(clip) = make_meta_clip(&dir) else {
+            eprintln!("skipping: ffmpeg unavailable or clip generation failed");
+            return;
+        };
+        let engine = mpv_engine::Engine::builder()
+            .property("config", "no")
+            .property("ao", "null")
+            .property("vo", "null")
+            .property("cache", "yes")
+            .property("cache-secs", "30")
+            .property("pause", "yes")
+            .build().unwrap();
+        engine.observe_demux_cache().unwrap();
+        engine.load(&clip.to_string_lossy()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let observed = 'wait: loop {
+            for event in engine.pump_events() {
+                if let mpv_engine::PlaybackEvent::DemuxCacheChanged(cache) = event {
+                    if cache.eof && !cache.ranges.is_empty() {
+                        break 'wait cache;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "no buffered ranges in cache events");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(engine.demux_cache().as_ref(), Some(&observed));
+        // This mpv property is a node. Some versions reject every
+        // expanded subproperty even with the entire clip in cache.
+        assert!(observed.bof && observed.eof);
+        assert_eq!(observed.ranges.len(), 1);
+        let (start, end) = observed.ranges[0];
+        assert!(start.abs() < 0.1, "start={start}");
+        assert!((end - 12.0).abs() < 0.2, "end={end}");
+        drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
 
