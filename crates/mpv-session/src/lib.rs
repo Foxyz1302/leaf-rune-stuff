@@ -400,9 +400,11 @@ impl Session {
     /// Select the subtitle track by mpv id (`sid`); `None` turns
     /// subtitles off.
     pub fn set_subtitle_track(&mut self, sid: Option<i64>) {
-        if let Some(id) = sid {
-            self.refresh_deferred(id);
-        }
+        let replaced = self.finish_reload();
+        let sid = sid.map(|id| match replaced {
+            Some((old, new)) if old == id => new,
+            _ => self.refresh_deferred(id),
+        });
         match &mut self.0 {
             Backend::Exported(session) => session.set_subtitle_track(sid),
             Backend::Sw(session) => session.set_subtitle_track(sid),
@@ -546,6 +548,7 @@ impl Session {
 
     /// Reopen the current source from the top (Dart `reloadVideo`).
     pub fn reload(&mut self) -> bool {
+        self.finish_reload();
         // Consume any outstanding Loaded notification for the outgoing file.
         self.poll();
         let (engine, loaded) = match &mut self.0 {
@@ -1194,15 +1197,20 @@ mod tests {
         std::fs::write(&sub, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
         let mut session = Session::open_sw(clip.to_string_lossy().into_owned(), vec![], (64, 64),
             Arc::new(|| {}), SessionOptions::silent()).unwrap();
-        session.attach_subtitles(vec![ExternalSubtitle {
-            index: 18, url: sub.to_string_lossy().into_owned(), title: "Spanish".into(), language: "spa".into(),
-        }], Some(18));
+        let tracks = (18..26).map(|index| {
+            let path = dir.join(format!("additional-{index}.srt"));
+            std::fs::copy(&sub, &path).unwrap();
+            ExternalSubtitle {
+                index, url: path.to_string_lossy().into_owned(), title: format!("Spanish {index}"), language: "spa".into(),
+            }
+        }).collect();
+        session.attach_subtitles(tracks, Some(18));
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             session.poll();
             if let Some(&(id, index)) = session.external_subtitle_ids().first() {
                 assert_eq!(index, 18);
-                if session.current_track_ids().1 == Some(id) {
+                if session.external_subtitle_ids().len() == 8 && session.current_track_ids().1 == Some(id) {
                     assert!(session.tracks().iter().any(|t| t.external && t.id == id && t.ty == TrackKind::Sub));
                     break;
                 }
@@ -1219,10 +1227,30 @@ mod tests {
             assert_eq!(session.current_track_ids().1, choice);
             assert!(session.reload_local_subtitle(18));
             session.poll();
-            assert_eq!(session.current_track_ids().1, choice);
+            let expected = if choice == Some(external) {
+                Some(session.external_subtitle_ids()[0].0)
+            } else { choice };
+            assert_eq!(session.current_track_ids().1, expected);
         }
-        session.select_track(TrackKind::Sub, Some(external));
-        assert_eq!(session.current_track_ids().1, Some(external));
+        session.select_track(TrackKind::Sub, Some(session.external_subtitle_ids()[0].0));
+        assert_eq!(session.current_track_ids().1, Some(session.external_subtitle_ids()[0].0));
+        assert!(session.queue_local_subtitle_reload(18));
+        assert!(session.subtitles_pending());
+        assert!(!session.queue_local_subtitle_reload(18));
+        session.select_track(TrackKind::Sub, None);
+        assert!(!session.subtitles_pending());
+        assert_eq!(session.current_track_ids().1, None);
+        assert!(!session.take_subtitle_reload_error(18));
+        session.select_track(TrackKind::Sub, Some(session.external_subtitle_ids()[0].0));
+        assert!(session.queue_local_subtitle_reload(18));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while session.subtitles_pending() {
+            session.poll();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.current_track_ids().1, Some(session.external_subtitle_ids()[0].0));
+        assert!(!session.take_subtitle_reload_error(18));
         assert!(session.reload());
         assert!(session.external_subtitle_ids().is_empty());
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -1231,8 +1259,8 @@ mod tests {
             assert!(Instant::now() < deadline, "subtitle reload timed out");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(session.external_subtitle_ids().len(), 1);
-        assert_eq!(session.tracks().iter().filter(|t| t.external && t.ty == TrackKind::Sub).count(), 1);
+        assert_eq!(session.external_subtitle_ids().iter().map(|t| t.1).collect::<Vec<_>>(), (18..26).collect::<Vec<_>>());
+        assert_eq!(session.tracks().iter().filter(|t| t.external && t.ty == TrackKind::Sub).count(), 8);
         drop(session);
         let _ = std::fs::remove_dir_all(dir);
     }
