@@ -149,33 +149,65 @@ fn with_alpha(color: Color, factor: f32) -> Color {
     Color { a: color.a * factor.clamp(0.0, 1.0), ..color }
 }
 
-/// Indeterminate spinner: a rounded 270° arc over a faint full-ring track,
-/// turning once per second around the exact centre of its square box.
-/// Fixed box + canvas arc (not a rotating font glyph) keeps the visual
-/// centre on the pivot; Reduced Motion holds it still.
+/// Indeterminate circular progress: a tapered comet band (bright thick head
+/// fading to a thin transparent tail) orbiting a faint full-ring track.
+///
+/// The band is a 48-segment mesh filled in the element's own buffer — no
+/// stroke caps, no font glyph — rotating about the exact centre of a fixed
+/// square box, so it reads as a continuous sweep rather than a spinning
+/// picture. Reduced Motion holds the rest pose.
 pub fn spinner(size: f32, thickness: f32, color: Color) -> rune::El {
     let size = size.max(1.0);
     let thickness = thickness.max(1.0);
-    let track = with_alpha(color, 0.18);
+    let track = with_alpha(color, 0.14);
     let body = rune::canvas_with(move |sz, _| {
         let (w, h) = (sz[0], sz[1]);
-        let r = (w.min(h) - thickness).max(0.0) * 0.5;
-        let c = [w * 0.5, h * 0.5];
+        let center = [w * 0.5, h * 0.5];
+        let outer_r = (w.min(h) * 0.5 - 0.5).max(0.0);
+        let mid_r = (outer_r - thickness * 0.5).max(0.0);
         let mut shape = rune::Shape::new();
-        if r > 0.0 {
-            use std::f32::consts::{FRAC_PI_2, PI, TAU};
+        if mid_r > 0.0 && outer_r > 0.0 {
             shape = shape.stroke_path(
-                &rune::shape::Path::arc(c, r, 0.0, TAU),
-                thickness,
+                &rune::shape::Path::arc(center, mid_r, 0.0, std::f32::consts::TAU),
+                thickness * 0.8,
                 rune::LineCap::Round,
                 track,
             );
-            shape = shape.stroke_path(
-                &rune::shape::Path::arc(c, r, -FRAC_PI_2, -FRAC_PI_2 + 1.5 * PI),
-                thickness,
-                rune::LineCap::Round,
-                color,
-            );
+        }
+        if mid_r > thickness * 0.5 {
+            const SEGMENTS: usize = 48;
+            let mut points = Vec::with_capacity(SEGMENTS * 6);
+            let mut colors = Vec::with_capacity(SEGMENTS * 2);
+            let head = -std::f32::consts::FRAC_PI_2;
+            let profile = |p: f32| -> (f32, f32) {
+                let rise = (p / 0.10).min(1.0);
+                let fall = ((1.0 - p) / 0.90).clamp(0.0, 1.0);
+                let width = thickness * (0.14 + 0.86 * rise * fall.powf(0.6));
+                let alpha = color.a * (rise * fall.powf(1.35));
+                (width, alpha)
+            };
+            let point = |angle: f32, half: f32, outward: f32| -> [f32; 2] {
+                let (sin, cos) = angle.sin_cos();
+                let r = mid_r + outward * half;
+                [center[0] + cos * r, center[1] + sin * r]
+            };
+            for i in 0..SEGMENTS {
+                let p0 = i as f32 / SEGMENTS as f32;
+                let p1 = (i + 1) as f32 / SEGMENTS as f32;
+                let (w0, a0) = profile(p0);
+                let (w1, a1) = profile(p1);
+                let a = head - p0 * std::f32::consts::TAU;
+                let b = head - p1 * std::f32::consts::TAU;
+                let in0 = point(a, w0 * 0.5, -1.0);
+                let out0 = point(a, w0 * 0.5, 1.0);
+                let in1 = point(b, w1 * 0.5, -1.0);
+                let out1 = point(b, w1 * 0.5, 1.0);
+                let paint = Color { a: (a0 + a1) * 0.5, ..color };
+                points.extend_from_slice(&[in0, out0, out1, in0, out1, in1]);
+                colors.push(paint);
+                colors.push(paint);
+            }
+            shape = shape.triangles(points, colors);
         }
         shape
     })
@@ -184,7 +216,7 @@ pub fn spinner(size: f32, thickness: f32, color: Color) -> rune::El {
     .a11y_hidden();
     rune::el()
         .size(size, size)
-        .looping(rune::LoopSpec::rotation(1.0))
+        .looping(rune::LoopSpec::rotation(1.1))
         .a11y_hidden()
         .child(body)
 }
