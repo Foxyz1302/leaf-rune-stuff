@@ -26,9 +26,10 @@ unserious; the code isn't.
 - `crates/mpv-engine` — vendored toolkit-agnostic libmpv embedding
   core (upstream `ophymx/mpv-engine` 0.2.1 + local export work).
   `publish = false`; treat as vendored, patch minimally.
-- `crates/leaf-ui` — toast state + pill and other reusable Rune UI
-  pieces. Pressable/InkWell-style interaction primitives are expected
-  to land here (starsync's `view/interaction.rs` is the prototype).
+- `crates/leaf-ui` — toast state + pill, image fade-ins, Material-style
+  interaction state layers (`controls`: `ButtonStyle`, `icon_button`,
+  `text_button`, hover/press curves and colour). App-specific overlay
+  constants stay in the consuming app.
 - `crates/leaf-pasteboard` — clipboard copies with honest payload
   sizes on Rune Tx primitives.
 
