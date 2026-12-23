@@ -76,6 +76,30 @@ pub use subtitles::ExternalSubtitle;
 use rune::{NativeSurface, Pixels, Waker};
 
 pub use meta::{CacheRanges, Chapter, Track, TrackKind};
+
+/// Dart `media_kit_host.dart` cache policy: 150 s read-ahead for skips
+/// over openings, 256 MiB forward, 64 MiB back (mpv's back cache is
+/// byte-bounded, so low-bitrate video keeps much more past than forward
+/// seconds). Stream cache is on disk when the caller supplies a cache dir.
+pub(crate) fn apply_cache_policy(
+    mut builder: mpv_engine::EngineBuilder,
+    options: &SessionOptions,
+) -> mpv_engine::EngineBuilder {
+    builder = builder
+        .property("cache-secs", "150")
+        .property("demuxer-readahead-secs", "150")
+        .property("demuxer-max-bytes", "256MiB")
+        .property("demuxer-max-back-bytes", "64MiB")
+        .property("cache-on-disk", "no");
+    if let Some(dir) = &options.cache_dir {
+        let _ = std::fs::create_dir_all(dir.as_ref());
+        let dir = dir.to_string_lossy().into_owned();
+        builder = builder
+            .property("cache-on-disk", "yes")
+            .property("demuxer-cache-dir", &dir);
+    }
+    builder
+}
 pub use size::{fit_render_size, fit_render_size_capped};
 
 /// How many segments behind its edge a live HLS stream opens
@@ -127,7 +151,7 @@ pub fn is_stream_source(source: &str) -> bool {
 }
 
 /// Per-session open options.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionOptions {
     /// Open a real audio output. `false` builds the engine with
     /// `ao=null` before init, so no audio device is ever opened.
@@ -149,19 +173,31 @@ pub struct SessionOptions {
     /// target. Default follow-destination sizing reallocates on
     /// resize and pairs with app-side coalescing when that matters.
     pub fixed_export: bool,
+    /// Directory for mpv's on-disk demuxer cache (`cache-on-disk`) on
+    /// stream sources: the forward/back packet cache lives there instead
+    /// of RAM. `None` keeps it in RAM (mpv's default). Must be a
+    /// disk-backed directory, never a RAM tmpfs.
+    pub cache_dir: Option<std::sync::Arc<std::path::PathBuf>>,
 }
 
 impl Default for SessionOptions {
     /// Audio on — the interactive library-caller default.
     fn default() -> Self {
-        Self { audio: true, live: false, start_paused: false, fixed_export: false }
+        Self { audio: true, live: false, start_paused: false, fixed_export: false, cache_dir: None }
     }
 }
 
 impl SessionOptions {
     /// No audio device is opened (`ao=null`).
     pub fn silent() -> Self {
-        Self { audio: false, live: false, start_paused: false, fixed_export: false }
+        Self { audio: false, live: false, start_paused: false, fixed_export: false, cache_dir: None }
+    }
+
+    /// Keep the stream demuxer cache on disk under `dir` instead of RAM.
+    #[must_use]
+    pub fn with_cache_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.cache_dir = Some(std::sync::Arc::new(dir.into()));
+        self
     }
 
     #[must_use]

@@ -150,7 +150,7 @@ impl ExportSession {
     ) -> Result<Self, String> {
         let is_stream = is_stream_source(&source);
         let lavf_live_open = crate::live_start_option(crate::LIVE_OPEN_SEGMENTS);
-        let mut builder = Engine::video()
+        let builder = Engine::video()
             .property("config", "no")
             .property("ytdl", "no")
             .property("vo", "libmpv")
@@ -158,9 +158,8 @@ impl ExportSession {
             .property("keep-open", "always")
             .property("video-sync", "desync")
             .property("volume-max", "150")
-            .property("cache-secs", "30")
-            .property("demuxer-max-bytes", "64MiB")
             .property("demuxer-lavf-o", &lavf_live_open);
+        let mut builder = crate::apply_cache_policy(builder, &options);
         if !options.audio {
             builder = builder.property("ao", "null");
         }

@@ -87,7 +87,7 @@ impl ExportSession {
     ) -> Result<Self, String> {
         let is_stream = is_stream_source(&source);
         let lavf_live_open = crate::live_start_option(crate::LIVE_OPEN_SEGMENTS);
-        let mut builder = Engine::video()
+        let builder = Engine::video()
             // Embedded determinism: never let the user's mpv.conf
             // alter hwdec/ao/cache/vo (crate docs). System fontconfig
             // fonts for subtitles are unaffected by config=no.
@@ -111,12 +111,11 @@ impl ExportSession {
             // mpv caps `volume` at `volume-max` (130 by default); the
             // transport exposes 0..=150.
             .property("volume-max", "150")
-            .property("cache-secs", "30")
-            .property("demuxer-max-bytes", "64MiB")
             // A live HLS stream opens LIVE_OPEN_SEGMENTS behind its
             // edge (the app pins this on every player; other formats
             // ignore the option).
             .property("demuxer-lavf-o", &lavf_live_open);
+        let mut builder = crate::apply_cache_policy(builder, &options);
         if !options.audio {
             // Set before init/load so no audio device is ever opened.
             builder = builder.property("ao", "null");
