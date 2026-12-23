@@ -144,6 +144,51 @@ pub fn text_button<S: 'static>(
         .child(content)
 }
 
+/// A signed alpha copy of [color] (channels untouched).
+fn with_alpha(color: Color, factor: f32) -> Color {
+    Color { a: color.a * factor.clamp(0.0, 1.0), ..color }
+}
+
+/// Indeterminate spinner: a rounded 270° arc over a faint full-ring track,
+/// turning once per second around the exact centre of its square box.
+/// Fixed box + canvas arc (not a rotating font glyph) keeps the visual
+/// centre on the pivot; Reduced Motion holds it still.
+pub fn spinner(size: f32, thickness: f32, color: Color) -> rune::El {
+    let size = size.max(1.0);
+    let thickness = thickness.max(1.0);
+    let track = with_alpha(color, 0.18);
+    let body = rune::canvas_with(move |sz, _| {
+        let (w, h) = (sz[0], sz[1]);
+        let r = (w.min(h) - thickness).max(0.0) * 0.5;
+        let c = [w * 0.5, h * 0.5];
+        let mut shape = rune::Shape::new();
+        if r > 0.0 {
+            use std::f32::consts::{FRAC_PI_2, PI, TAU};
+            shape = shape.stroke_path(
+                &rune::shape::Path::arc(c, r, 0.0, TAU),
+                thickness,
+                rune::LineCap::Round,
+                track,
+            );
+            shape = shape.stroke_path(
+                &rune::shape::Path::arc(c, r, -FRAC_PI_2, -FRAC_PI_2 + 1.5 * PI),
+                thickness,
+                rune::LineCap::Round,
+                color,
+            );
+        }
+        shape
+    })
+    .w_full()
+    .h_full()
+    .a11y_hidden();
+    rune::el()
+        .size(size, size)
+        .looping(rune::LoopSpec::rotation(1.0))
+        .a11y_hidden()
+        .child(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +224,17 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.hits, 11, "text button press fired");
+    }
+
+    #[test]
+    fn spinner_mounts_square_centred() {
+        let mut rt = Runtime::new((), |_: &(), _: &mut rune::Cx<()>| {
+            rune::row().w_full().h_full().center().child(spinner(24.0, 2.5, Color::WHITE).key("spin"))
+        }, (100.0, 100.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let spin = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("spin")).expect("spinner mounted");
+        assert_eq!((spin.rect[2], spin.rect[3]), (24.0, 24.0), "square pivot box");
+        assert!((spin.rect[0] + spin.rect[2] * 0.5 - 50.0).abs() < 0.01);
+        assert!((spin.rect[1] + spin.rect[3] * 0.5 - 50.0).abs() < 0.01);
     }
 }

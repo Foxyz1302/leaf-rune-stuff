@@ -27,7 +27,7 @@ use rune::{
 pub mod controls;
 pub use controls::{
     ButtonStyle, HOVER, PRESS, PressFeedback, icon_button, lerp_color, motion_120, motion_160,
-    press_down, press_up, text_button,
+    press_down, press_up, spinner, text_button,
 };
 
 /// Image fade-in duration in seconds (ease-out; 180 ms like the Flutter
