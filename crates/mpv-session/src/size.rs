@@ -7,14 +7,17 @@ pub fn fit_render_size(destination: (u32, u32), source: Option<(u32, u32)>) -> (
     fit_render_size_capped(destination, source, true)
 }
 
-/// [`fit_render_size`] with the 1080p-class cap optional: uncapped
-/// ("sharp video", Dart's screen-resolution rendering in
-/// `ScreenResSetting`, player_settings.dart:246-268) renders at the
-/// destination size — mpv itself scales (upscaling a low-res source
-/// there beats texture-scaling a source-sized export, and renders
-/// subtitles at display resolution). Capped mode keeps the source
-/// bound as well (never upscale) and the 1080p-class ceiling. Both
-/// keep even dimensions.
+/// [`fit_render_size`] with the 1080p-class cap optional. The export
+/// is the destination box fitted to the source's aspect (Flutter's
+/// `fitOutputSize`, player_host.dart:241-253): mpv renders the
+/// picture rectangle at that size — the texture carries no internal
+/// letterbox — so uncapped ("sharp video", Dart's
+/// screen-resolution rendering in `ScreenResSetting`,
+/// player_settings.dart:246-268) upscales inside mpv (shaders and
+/// libass work at the fitted size, beating texture-scaling a
+/// source-sized export), while capped mode shrinks the fitted box
+/// uniformly to the source bound (never upscale) and the
+/// 1080p-class ceiling. Both keep even dimensions.
 pub fn fit_render_size_capped(
     destination: (u32, u32),
     source: Option<(u32, u32)>,
@@ -26,25 +29,26 @@ pub fn fit_render_size_capped(
     }
     let dest_w = dest_w as f32;
     let dest_h = dest_h as f32;
-    let cap = if capped {
-        (MAX_RENDER_WIDTH as f32 / dest_w)
-            .min(MAX_RENDER_HEIGHT as f32 / dest_h)
-            .min(1.0)
-    } else {
-        1.0
-    };
-    let mut width = dest_w * cap;
-    let mut height = dest_h * cap;
-    if capped {
-        if let Some((source_w, source_h)) = source {
-            if source_w > 0 && source_h > 0 {
-                let source_cap = (source_w as f32 / width)
-                    .min(source_h as f32 / height)
-                    .min(1.0);
-                width *= source_cap;
-                height *= source_cap;
-            }
+    let source = source.filter(|(w, h)| *w > 0 && *h > 0);
+    let (mut width, mut height) = match source {
+        Some((source_w, source_h)) => {
+            let scale =
+                (dest_w / source_w as f32).min(dest_h / source_h as f32);
+            (source_w as f32 * scale, source_h as f32 * scale)
         }
+        None => (dest_w, dest_h),
+    };
+    if capped {
+        let mut cap = (MAX_RENDER_WIDTH as f32 / width)
+            .min(MAX_RENDER_HEIGHT as f32 / height)
+            .min(1.0);
+        if let Some((source_w, source_h)) = source {
+            cap = cap
+                .min(source_w as f32 / width)
+                .min(source_h as f32 / height);
+        }
+        width *= cap;
+        height *= cap;
     }
     let max_w = if capped { MAX_RENDER_WIDTH } else { u32::MAX };
     let max_h = if capped { MAX_RENDER_HEIGHT } else { u32::MAX };
@@ -108,16 +112,36 @@ mod tests {
             (3840, 2160),
             "sharp mode: destination size, source upscaled by mpv"
         );
+        // Sharp mode fits the destination to the source aspect
+        // (the owner's portrait-relay case): 1920x1080 fitted to
+        // 480x248 is 1920x992, upscaled by mpv, no letterbox bars
+        // burned into the texture.
         assert_eq!(
             fit_render_size_capped((1920, 1080), Some((480, 248)), false),
-            (1920, 1080),
-            "sharp mode: the owner's portrait-relay case"
+            (1920, 992),
+            "sharp mode: fitted to source aspect"
         );
-        // Capped keeps the source bound (never upscale; aspect
-        // preserved by the limiting dimension).
+        // Capped keeps the source bound at the source's own size
+        // and aspect (never upscale, never aspect-distorted).
         assert_eq!(
             fit_render_size_capped((1920, 1080), Some((480, 248)), true),
-            (440, 248)
+            (480, 248)
+        );
+        // Aspect-mismatched destinations fit in both modes: a
+        // 4:3 source in a 16:9 box renders 4:3, not a 16:9 texture
+        // shrunk below the source.
+        assert_eq!(
+            fit_render_size_capped((1280, 720), Some((640, 480)), true),
+            (640, 480)
+        );
+        assert_eq!(
+            fit_render_size_capped((1280, 720), Some((640, 480)), false),
+            (960, 720)
+        );
+        // Portrait source in a landscape box fits by height.
+        assert_eq!(
+            fit_render_size_capped((1920, 1080), Some((480, 640)), false),
+            (810, 1080)
         );
         assert_eq!(fit_render_size_capped((0, 720), None, false), (0, 0));
     }
